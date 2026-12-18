@@ -1,0 +1,735 @@
+//! Bloqueador de anúncios.
+//!
+//! Entende o formato das listas EasyList / Adblock Plus (a parte mais usada dele) e o
+//! formato "hosts". Regras que ele não entende são ignoradas, nunca adivinhadas.
+//!
+//! Para continuar rápido com dezenas de milhares de regras, cada regra é guardada em um
+//! índice: pelo nome do site (`||site.com^`) ou por uma palavra que ela exige na URL.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::url;
+
+pub const DOCUMENT: u16 = 1 << 0;
+pub const SUBDOCUMENT: u16 = 1 << 1;
+pub const STYLESHEET: u16 = 1 << 2;
+pub const IMAGE: u16 = 1 << 3;
+pub const MEDIA: u16 = 1 << 4;
+pub const FONT: u16 = 1 << 5;
+pub const SCRIPT: u16 = 1 << 6;
+pub const XHR: u16 = 1 << 7;
+pub const WEBSOCKET: u16 = 1 << 8;
+pub const PING: u16 = 1 << 9;
+pub const OTHER: u16 = 1 << 10;
+pub const POPUP: u16 = 1 << 11;
+
+const ALL_TYPES: u16 = 0x0FFF;
+/// Regra sem tipo explícito não vale para a página principal nem para pop-ups.
+const DEFAULT_TYPES: u16 = ALL_TYPES & !(DOCUMENT | POPUP);
+const MAX_URL: usize = 4096;
+
+fn type_from_name(name: &str) -> Option<u16> {
+    Some(match name {
+        "document" | "doc" => DOCUMENT,
+        "subdocument" | "frame" => SUBDOCUMENT,
+        "stylesheet" | "css" => STYLESHEET,
+        "image" => IMAGE,
+        "media" => MEDIA,
+        "font" => FONT,
+        "script" => SCRIPT,
+        "xmlhttprequest" | "xhr" => XHR,
+        "websocket" => WEBSOCKET,
+        "ping" | "beacon" => PING,
+        "other" | "object" => OTHER,
+        "popup" => POPUP,
+        "all" => ALL_TYPES,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Anchor {
+    None,
+    Start,
+    Domain,
+}
+
+struct Rule {
+    pattern: Box<[u8]>,
+    anchor: Anchor,
+    end: bool,
+    types: u16,
+    third_party: Option<bool>,
+    only_on: Vec<Box<str>>,
+    not_on: Vec<Box<str>>,
+}
+
+struct Query {
+    url: String,
+    host_start: usize,
+    host_end: usize,
+    page_host: String,
+    third_party: bool,
+    kind: u16,
+}
+
+impl Query {
+    fn new(request: &str, page: &str, kind: u16) -> Option<Query> {
+        let mut cut = request.len().min(MAX_URL);
+        while !request.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let lower = request[..cut].to_ascii_lowercase();
+        let (host_start, host_end) = url::host_range(&lower)?;
+        let page_host = url::host(page);
+        let third_party = !page_host.is_empty()
+            && url::site(&page_host) != url::site(lower[host_start..host_end].trim_end_matches('.'));
+        Some(Query {
+            url: lower,
+            host_start,
+            host_end,
+            page_host,
+            third_party,
+            kind,
+        })
+    }
+
+    fn host(&self) -> &str {
+        self.url[self.host_start..self.host_end].trim_end_matches('.')
+    }
+}
+
+/// `host` é `domain` ou um subdomínio dele.
+fn within(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// `a.b.c` -> `a.b.c`, `b.c`, `c`
+fn suffixes(host: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(host).filter(|h| !h.is_empty()), |h| {
+        h.split_once('.').map(|(_, rest)| rest)
+    })
+}
+
+fn is_separator(c: u8) -> bool {
+    !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%') || c >= 0x80)
+}
+
+/// Compara o padrão a partir do começo de `text`. `*` é curinga e `^` é separador.
+fn glob(pattern: &[u8], text: &[u8], to_end: bool) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        if p == pattern.len() {
+            if !to_end || t == text.len() {
+                return true;
+            }
+        } else if pattern[p] == b'*' {
+            p += 1;
+            star = Some((p, t));
+            continue;
+        } else if t < text.len()
+            && (pattern[p] == text[t] || (pattern[p] == b'^' && is_separator(text[t])))
+        {
+            p += 1;
+            t += 1;
+            continue;
+        } else if t == text.len() && pattern[p] == b'^' {
+            p += 1;
+            continue;
+        }
+        match star {
+            Some((sp, st)) if st < text.len() => {
+                star = Some((sp, st + 1));
+                p = sp;
+                t = st + 1;
+            }
+            _ => return false,
+        }
+    }
+}
+
+impl Rule {
+    fn options_allow(&self, q: &Query) -> bool {
+        self.types & q.kind != 0
+            && self.third_party.is_none_or(|wanted| wanted == q.third_party)
+            && (self.only_on.is_empty() || self.only_on.iter().any(|d| within(&q.page_host, d)))
+            && !self.not_on.iter().any(|d| within(&q.page_host, d))
+    }
+
+    fn pattern_matches(&self, q: &Query) -> bool {
+        let url = q.url.as_bytes();
+        match self.anchor {
+            Anchor::Start => glob(&self.pattern, url, self.end),
+            Anchor::Domain => {
+                let mut at = q.host_start;
+                loop {
+                    if glob(&self.pattern, &url[at..], self.end) {
+                        return true;
+                    }
+                    match url[at..q.host_end].iter().position(|&b| b == b'.') {
+                        Some(dot) => at += dot + 1,
+                        None => return false,
+                    }
+                }
+            }
+            Anchor::None => match self.pattern.first() {
+                None => true,
+                Some(&first) => (0..url.len()).any(|i| {
+                    (first == b'^' || first == b'*' || url[i] == first)
+                        && glob(&self.pattern, &url[i..], self.end)
+                }),
+            },
+        }
+    }
+
+    /// Para regras do tipo `||site.com^`, que podem ser achadas direto pelo nome do site.
+    fn plain_host(&self) -> Option<&str> {
+        if self.anchor != Anchor::Domain || self.end {
+            return None;
+        }
+        let host = std::str::from_utf8(self.pattern.strip_suffix(b"^")?).ok()?;
+        let ok = !host.is_empty()
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_');
+        ok.then_some(host)
+    }
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'%'
+}
+
+#[derive(Default)]
+struct Index {
+    rules: Vec<Rule>,
+    by_host: HashMap<Box<str>, Vec<u32>>,
+    by_token: HashMap<Box<str>, Vec<u32>>,
+    rest: Vec<u32>,
+}
+
+impl Index {
+    /// Escolhe uma palavra que obrigatoriamente aparece inteira em toda URL que casa.
+    fn best_token<'r>(&self, rule: &'r Rule) -> Option<&'r str> {
+        let p = &rule.pattern;
+        let mut best: Option<(&str, usize)> = None;
+        let mut i = 0;
+        while i < p.len() {
+            if !is_token_byte(p[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < p.len() && is_token_byte(p[i]) {
+                i += 1;
+            }
+            let left_ok = if start == 0 {
+                rule.anchor != Anchor::None
+            } else {
+                p[start - 1] != b'*' && p[start - 1] < 0x80
+            };
+            let right_ok = if i == p.len() {
+                rule.end
+            } else {
+                p[i] != b'*' && p[i] < 0x80
+            };
+            if i - start < 2 || !left_ok || !right_ok {
+                continue;
+            }
+            let Ok(token) = std::str::from_utf8(&p[start..i]) else {
+                continue;
+            };
+            let mut cost = self.by_token.get(token).map_or(0, Vec::len);
+            if matches!(token, "http" | "https" | "www" | "com" | "net" | "js" | "br") {
+                cost += 10_000;
+            }
+            if best.is_none_or(|(t, c)| cost < c || (cost == c && token.len() > t.len())) {
+                best = Some((token, cost));
+            }
+        }
+        best.map(|(t, _)| t)
+    }
+
+    fn add(&mut self, rule: Rule) {
+        let id = self.rules.len() as u32;
+        if let Some(host) = rule.plain_host() {
+            self.by_host.entry(host.into()).or_default().push(id);
+        } else if let Some(token) = self.best_token(&rule) {
+            self.by_token.entry(token.into()).or_default().push(id);
+        } else {
+            self.rest.push(id);
+        }
+        self.rules.push(rule);
+    }
+
+    fn matches(&self, q: &Query) -> bool {
+        let full = |id: &u32| {
+            let rule = &self.rules[*id as usize];
+            rule.options_allow(q) && rule.pattern_matches(q)
+        };
+        for host in suffixes(q.host()) {
+            if let Some(ids) = self.by_host.get(host) {
+                if ids.iter().any(|&id| self.rules[id as usize].options_allow(q)) {
+                    return true;
+                }
+            }
+        }
+        for token in q
+            .url
+            .split(|c: char| !(c.is_ascii() && is_token_byte(c as u8)))
+            .filter(|t| t.len() >= 2)
+        {
+            if self.by_token.get(token).is_some_and(|ids| ids.iter().any(full)) {
+                return true;
+            }
+        }
+        self.rest.iter().any(full)
+    }
+}
+
+fn parse_network(line: &str) -> Option<(bool, Rule)> {
+    let (exception, mut body) = match line.strip_prefix("@@") {
+        Some(rest) => (true, rest),
+        None => (false, line),
+    };
+    let is_regex = |s: &str| s.len() > 1 && s.starts_with('/') && s.ends_with('/');
+    if is_regex(body) {
+        return None;
+    }
+
+    let (mut wanted, mut unwanted) = (0u16, 0u16);
+    let mut third_party = None;
+    let mut only_on: Vec<Box<str>> = Vec::new();
+    let mut not_on: Vec<Box<str>> = Vec::new();
+
+    if let Some(at) = body.rfind('$') {
+        let options = &body[at + 1..];
+        body = &body[..at];
+        for option in options.split(',') {
+            let option = option.trim().to_ascii_lowercase();
+            if let Some(list) = option.strip_prefix("domain=") {
+                let mut had_positive = false;
+                for domain in list.split('|') {
+                    match domain.strip_prefix('~') {
+                        Some(d) if !d.contains('*') => not_on.push(d.into()),
+                        Some(_) => return None,
+                        None => {
+                            had_positive = true;
+                            if !domain.is_empty() && !domain.contains('*') {
+                                only_on.push(domain.into());
+                            }
+                        }
+                    }
+                }
+                if had_positive && only_on.is_empty() {
+                    return None;
+                }
+                continue;
+            }
+            match option.as_str() {
+                "third-party" | "3p" | "~first-party" => third_party = Some(true),
+                "~third-party" | "first-party" | "1p" => third_party = Some(false),
+                "match-case" | "important" => {}
+                other => match other.strip_prefix('~') {
+                    Some(name) => unwanted |= type_from_name(name)?,
+                    None => wanted |= type_from_name(other)?,
+                },
+            }
+        }
+    }
+    if is_regex(body) {
+        return None;
+    }
+
+    let mut anchor = Anchor::None;
+    if let Some(rest) = body.strip_prefix("||") {
+        anchor = Anchor::Domain;
+        body = rest;
+    } else if let Some(rest) = body.strip_prefix('|') {
+        anchor = Anchor::Start;
+        body = rest;
+    }
+    let mut end = false;
+    if let Some(rest) = body.strip_suffix('|') {
+        end = true;
+        body = rest;
+    }
+    if body.starts_with('*') {
+        anchor = Anchor::None;
+        body = body.trim_start_matches('*');
+    }
+    if body.ends_with('*') {
+        end = false;
+        body = body.trim_end_matches('*');
+    }
+    // Um padrão curto demais só é aceito se a regra for limitada a sites específicos.
+    if body.len() < 3 && only_on.is_empty() {
+        return None;
+    }
+
+    let types = if wanted != 0 {
+        wanted & !unwanted
+    } else {
+        DEFAULT_TYPES & !unwanted
+    };
+    Some((
+        exception,
+        Rule {
+            pattern: body.to_ascii_lowercase().into_bytes().into_boxed_slice(),
+            anchor,
+            end,
+            types,
+            third_party,
+            only_on,
+            not_on,
+        },
+    ))
+}
+
+fn safe_selector(selector: &str) -> bool {
+    const UNSUPPORTED: [&str; 12] = [
+        "{",
+        "}",
+        "/*",
+        ":-abp-",
+        ":has-text",
+        ":contains(",
+        ":matches-",
+        ":upward",
+        ":xpath",
+        ":remove",
+        ":style(",
+        "+js(",
+    ];
+    !selector.is_empty()
+        && !selector.starts_with(['+', '^'])
+        && !UNSUPPORTED.iter().any(|u| selector.contains(u))
+}
+
+/// Separa `dominios##seletor`. Devolve `None` para regras de rede.
+fn split_cosmetic(line: &str) -> Option<(&str, &str, &str)> {
+    let at = line.find('#')?;
+    let domains = &line[..at];
+    if domains.contains(['/', '|', '^', '$', '=', '?', '&', ' ']) {
+        return None;
+    }
+    let rest = &line[at..];
+    for marker in ["#@#", "##", "#?#", "#$#", "#%#"] {
+        if let Some(selector) = rest.strip_prefix(marker) {
+            return Some((domains, marker, selector));
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+pub struct Engine {
+    block: Index,
+    allow: Index,
+    generic_css: Vec<String>,
+    site_css: HashMap<String, Vec<String>>,
+    css_exceptions: HashMap<String, HashSet<String>>,
+    global_css_exceptions: HashSet<String>,
+    ignored: usize,
+}
+
+impl Engine {
+    pub fn new() -> Engine {
+        Engine::default()
+    }
+
+    /// Acrescenta uma lista inteira.
+    ///
+    /// `generic_cosmetics` controla se as regras de esconder elementos que valem para
+    /// *todos* os sites são usadas. Nas listas grandes elas são milhares e deixam as
+    /// páginas lentas, então o navegador as liga só para a lista pequena que vem com ele.
+    pub fn add_list(&mut self, list: &str, generic_cosmetics: bool) {
+        for line in list.lines() {
+            self.add_line(line.trim_start_matches('\u{feff}').trim(), generic_cosmetics);
+        }
+    }
+
+    fn add_line(&mut self, line: &str, generic_cosmetics: bool) {
+        let comment = line.is_empty()
+            || line.starts_with('!')
+            || line.starts_with('[')
+            || line == "#"
+            || line.starts_with("# ");
+        if comment {
+            return;
+        }
+        if let Some((domains, marker, selector)) = split_cosmetic(line) {
+            self.add_cosmetic(domains, marker, selector.trim(), generic_cosmetics);
+            return;
+        }
+
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        if matches!(first, "0.0.0.0" | "127.0.0.1" | "::" | "::1") {
+            for host in words.take_while(|w| !w.starts_with('#')) {
+                if host.contains('.') && host.parse::<std::net::IpAddr>().is_err() {
+                    if let Some((_, rule)) = parse_network(&format!("||{host}^")) {
+                        self.block.add(rule);
+                    }
+                }
+            }
+            return;
+        }
+
+        match parse_network(line) {
+            Some((true, rule)) => self.allow.add(rule),
+            Some((false, rule)) => self.block.add(rule),
+            None => self.ignored += 1,
+        }
+    }
+
+    fn add_cosmetic(&mut self, domains: &str, marker: &str, selector: &str, generic: bool) {
+        if !matches!(marker, "##" | "#@#") || !safe_selector(selector) {
+            self.ignored += 1;
+            return;
+        }
+        let exception = marker == "#@#";
+        let mut positive = false;
+        for domain in domains.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+            let (negated, domain) = match domain.strip_prefix('~') {
+                Some(d) => (true, d),
+                None => (false, domain),
+            };
+            positive |= !negated;
+            if domain.contains('*') {
+                continue;
+            }
+            let domain = domain.to_ascii_lowercase();
+            if negated != exception {
+                self.css_exceptions
+                    .entry(domain)
+                    .or_default()
+                    .insert(selector.to_string());
+            } else if !exception {
+                self.site_css
+                    .entry(domain)
+                    .or_default()
+                    .push(selector.to_string());
+            }
+        }
+        if !positive {
+            if exception && domains.is_empty() {
+                self.global_css_exceptions.insert(selector.to_string());
+            } else if !exception && generic {
+                self.generic_css.push(selector.to_string());
+            }
+        }
+    }
+
+    fn page_is_allowed(&self, page: &str) -> bool {
+        Query::new(page, page, DOCUMENT).is_some_and(|q| self.allow.matches(&q))
+    }
+
+    /// Deve bloquear o pedido de `request` feito pela página `page`?
+    pub fn should_block(&self, request: &str, page: &str, kind: u16) -> bool {
+        let Some(query) = Query::new(request, page, kind) else {
+            return false;
+        };
+        self.block.matches(&query) && !self.allow.matches(&query) && !self.page_is_allowed(page)
+    }
+
+    /// CSS que esconde os espaços de anúncio na página.
+    pub fn cosmetic_css(&self, page: &str) -> String {
+        let host = url::host(page);
+        if host.is_empty() || self.page_is_allowed(page) {
+            return String::new();
+        }
+        let mut excluded: HashSet<&str> =
+            self.global_css_exceptions.iter().map(String::as_str).collect();
+        for domain in suffixes(&host) {
+            if let Some(set) = self.css_exceptions.get(domain) {
+                excluded.extend(set.iter().map(String::as_str));
+            }
+        }
+        let specific = suffixes(&host)
+            .filter_map(|d| self.site_css.get(d))
+            .flatten();
+        let mut css = String::new();
+        for selector in self.generic_css.iter().chain(specific) {
+            if !excluded.contains(selector.as_str()) {
+                css.push_str(selector);
+                css.push_str("{display:none!important}\n");
+            }
+        }
+        css
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.block.rules.len()
+            + self.allow.rules.len()
+            + self.generic_css.len()
+            + self.site_css.values().map(Vec::len).sum::<usize>()
+    }
+
+    pub fn ignored_count(&self) -> usize {
+        self.ignored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine(list: &str) -> Engine {
+        let mut e = Engine::new();
+        e.add_list(list, true);
+        e
+    }
+
+    const PAGE: &str = "https://jornal.com.br/noticia";
+
+    fn blocks(e: &Engine, url: &str, kind: u16) -> bool {
+        e.should_block(url, PAGE, kind)
+    }
+
+    #[test]
+    fn domain_rules_respect_boundaries() {
+        let e = engine("||doubleclick.net^");
+        assert!(blocks(&e, "https://doubleclick.net/x", SCRIPT));
+        assert!(blocks(&e, "https://googleads.g.doubleclick.net/pagead/x.js", SCRIPT));
+        assert!(blocks(&e, "https://DoubleClick.NET:443/x", IMAGE));
+        assert!(!blocks(&e, "https://doubleclick.net.exemplo.com/x", SCRIPT));
+        assert!(!blocks(&e, "https://notdoubleclick.net/x", SCRIPT));
+        assert!(!blocks(&e, "https://exemplo.com/?u=doubleclick.net", SCRIPT));
+        assert!(!blocks(&e, "https://doubleclick.net/", DOCUMENT));
+    }
+
+    #[test]
+    fn substrings_wildcards_separators_and_anchors() {
+        let e = engine("/banner/ads/*\n-ad-300x250.\n||site.com/track^\n|https://ads.\n.swf|\n/promo/*/pixel.");
+        assert!(blocks(&e, "https://a.com/banner/ads/1.png", IMAGE));
+        assert!(blocks(&e, "https://a.com/x-ad-300x250.gif", IMAGE));
+        assert!(blocks(&e, "https://site.com/track?id=1", XHR));
+        assert!(blocks(&e, "https://site.com/track", XHR));
+        assert!(!blocks(&e, "https://site.com/tracking", XHR));
+        assert!(blocks(&e, "https://ads.exemplo.org/a", SCRIPT));
+        assert!(!blocks(&e, "https://exemplo.org/?r=https://ads.x", SCRIPT));
+        assert!(blocks(&e, "https://a.com/f.swf", OTHER));
+        assert!(!blocks(&e, "https://a.com/f.swf?x", OTHER));
+        assert!(blocks(&e, "https://a.com/promo/2026/dez/pixel.gif", IMAGE));
+    }
+
+    #[test]
+    fn options() {
+        let e = engine(
+            "||tracker.com^$third-party\n||img.com^$image\n||w.com^$domain=jornal.com.br|~blog.jornal.com.br\n||s.com^$~script",
+        );
+        assert!(blocks(&e, "https://tracker.com/t", SCRIPT));
+        assert!(!e.should_block("https://cdn.tracker.com/t", "https://tracker.com/", SCRIPT));
+        assert!(blocks(&e, "https://img.com/a", IMAGE));
+        assert!(!blocks(&e, "https://img.com/a", SCRIPT));
+        assert!(blocks(&e, "https://w.com/a", SCRIPT));
+        assert!(!e.should_block("https://w.com/a", "https://blog.jornal.com.br/", SCRIPT));
+        assert!(!e.should_block("https://w.com/a", "https://outro.com/", SCRIPT));
+        assert!(blocks(&e, "https://s.com/a", IMAGE));
+        assert!(!blocks(&e, "https://s.com/a", SCRIPT));
+    }
+
+    #[test]
+    fn exceptions_hosts_format_and_popups() {
+        let e = engine(
+            "0.0.0.0 ads.ruim.com outro.ruim.com # comentário\n127.0.0.1 localhost\n||cdn.com^\n@@||cdn.com/necessario.js$script\n@@||liberado.com^$document\n||popunder.com^$popup",
+        );
+        assert!(blocks(&e, "https://ads.ruim.com/x", SCRIPT));
+        assert!(blocks(&e, "https://outro.ruim.com/x", SCRIPT));
+        assert!(!blocks(&e, "http://localhost/x", SCRIPT));
+        assert!(blocks(&e, "https://cdn.com/anuncio.js", SCRIPT));
+        assert!(!blocks(&e, "https://cdn.com/necessario.js", SCRIPT));
+        assert!(!e.should_block("https://cdn.com/anuncio.js", "https://liberado.com/a", SCRIPT));
+        assert!(blocks(&e, "https://popunder.com/x", POPUP));
+        assert!(!blocks(&e, "https://popunder.com/x", SCRIPT));
+    }
+
+    #[test]
+    fn unsupported_rules_are_ignored_not_guessed() {
+        let e = engine("/ads[0-9]+/\n||a.com^$redirect=noop.js\n||b.com^$csp=default-src\nx.com#?#div:-abp-has(a)\n##+js(set, a, 1)\nab");
+        assert_eq!(e.rule_count(), 0);
+        assert_eq!(e.ignored_count(), 6);
+    }
+
+    #[test]
+    fn cosmetic_rules() {
+        let e = engine(
+            "##.publicidade\n###banner-topo\njornal.com.br##.patrocinado\nblog.com##.so-no-blog\njornal.com.br#@#.publicidade\n~jornal.com.br##.menos-no-jornal\n##div{color:red}",
+        );
+        let css = e.cosmetic_css(PAGE);
+        assert!(css.contains("#banner-topo{display:none!important}"));
+        assert!(css.contains(".patrocinado{"));
+        assert!(!css.contains(".publicidade"));
+        assert!(!css.contains(".so-no-blog"));
+        assert!(!css.contains(".menos-no-jornal"));
+        assert!(!css.contains("color:red"));
+        let other = e.cosmetic_css("https://www.blog.com/");
+        assert!(other.contains(".publicidade") && other.contains(".so-no-blog"));
+        assert!(other.contains(".menos-no-jornal"));
+        assert_eq!(e.cosmetic_css("about:blank"), "");
+    }
+
+    #[test]
+    fn large_list_cosmetics_skip_generic() {
+        let mut e = Engine::new();
+        e.add_list("##.generico\na.com##.especifico", false);
+        let css = e.cosmetic_css("https://a.com/");
+        assert!(css.contains(".especifico") && !css.contains(".generico"));
+    }
+
+    /// O índice nunca pode mudar o resultado: compara com o teste de todas as regras.
+    #[test]
+    fn index_agrees_with_brute_force() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const PARTS: [&str; 14] = [
+            "ads", "ad", "banner", "track", "com", "x", "/", "/", ".", "-", "_", "?", "=", "300",
+        ];
+        const RULE_EXTRA: [&str; 3] = ["*", "^", "%20"];
+        let mut hits = 0;
+        for _ in 0..3000 {
+            let mut body = String::new();
+            for _ in 0..1 + random(5) {
+                if random(6) == 0 {
+                    body.push_str(RULE_EXTRA[random(3)]);
+                } else {
+                    body.push_str(PARTS[random(PARTS.len())]);
+                }
+            }
+            let line = format!(
+                "{}{body}{}",
+                ["", "|", "||"][random(3)],
+                if random(5) == 0 { "|" } else { "" }
+            );
+            let Some((_, rule)) = parse_network(&line) else {
+                continue;
+            };
+            let mut index = Index::default();
+            index.add(rule);
+            for _ in 0..40 {
+                let mut url = String::from("https://");
+                url.push_str(["ads", "x", "banner.ads", "a.track", "com"][random(5)]);
+                url.push_str(".com/");
+                for _ in 0..random(7) {
+                    url.push_str(PARTS[random(PARTS.len())]);
+                }
+                let q = Query::new(&url, PAGE, SCRIPT).unwrap();
+                let rule = &index.rules[0];
+                let direct = rule.options_allow(&q) && rule.pattern_matches(&q);
+                hits += usize::from(direct);
+                assert_eq!(index.matches(&q), direct, "regra {line:?} url {url:?}");
+            }
+        }
+        assert!(hits > 500, "o teste precisa exercitar casos positivos ({hits})");
+    }
+}

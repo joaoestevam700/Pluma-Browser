@@ -1,0 +1,154 @@
+//! Simulador usado nos testes automáticos (não faz parte do navegador final).
+//!
+//! Lê um comando por linha na entrada e responde uma linha JSON, para que o teste em
+//! Chromium (testes/e2e.js) use exatamente o mesmo núcleo que o programa do Windows.
+//! `sim bench` mede a velocidade do bloqueador.
+
+use std::io::{BufRead, Write};
+use std::time::Instant;
+
+use pluma_core::adblock::{self, Engine};
+use pluma_core::browser::{Browser, Effect};
+use pluma_core::shield::Shield;
+use pluma_core::store::Store;
+use pluma_core::text::json;
+
+fn effect_json(browser: &Browser, effect: &Effect) -> String {
+    let simple = |kind: &str, id: u32| format!("{{\"t\":{},\"id\":{id}}}", json(kind));
+    match effect {
+        Effect::Create { id, private } => {
+            format!("{{\"t\":\"create\",\"id\":{id},\"private\":{private}}}")
+        }
+        Effect::Load { id, url } => {
+            let html = if url.is_empty() {
+                let private = browser.tab(*id).is_some_and(|t| t.private);
+                browser.new_tab_page(private)
+            } else {
+                String::new()
+            };
+            format!(
+                "{{\"t\":\"load\",\"id\":{id},\"url\":{},\"html\":{}}}",
+                json(url),
+                json(&html)
+            )
+        }
+        Effect::Destroy(id) => simple("destroy", *id),
+        Effect::Show(id) => simple("show", *id),
+        Effect::Back(id) => simple("back", *id),
+        Effect::Forward(id) => simple("forward", *id),
+        Effect::Reload(id) => simple("reload", *id),
+        Effect::FocusPage(id) => simple("focus-page", *id),
+        Effect::Cosmetic(id) => {
+            let url = browser.tab(*id).map_or("", |t| t.url.as_str());
+            let script = browser.shield.borrow().cosmetic_script(url);
+            format!(
+                "{{\"t\":\"cosmetic\",\"id\":{id},\"script\":{}}}",
+                json(&script.unwrap_or_default())
+            )
+        }
+        Effect::UiScript(script) => format!("{{\"t\":\"ui\",\"script\":{}}}", json(script)),
+        Effect::FocusAddress => "{\"t\":\"focus-address\"}".into(),
+        Effect::Layout => "{\"t\":\"layout\"}".into(),
+        Effect::Render => "{\"t\":\"render\"}".into(),
+        Effect::Quit => "{\"t\":\"quit\"}".into(),
+    }
+}
+
+fn kind(name: &str) -> u16 {
+    match name {
+        "document" => adblock::DOCUMENT,
+        "stylesheet" => adblock::STYLESHEET,
+        "image" => adblock::IMAGE,
+        "media" => adblock::MEDIA,
+        "font" => adblock::FONT,
+        "script" => adblock::SCRIPT,
+        "xhr" | "fetch" => adblock::XHR,
+        "subdocument" => adblock::SUBDOCUMENT,
+        _ => adblock::OTHER,
+    }
+}
+
+/// Mede com uma lista sintética do tamanho aproximado da EasyList.
+fn bench() {
+    let mut list = String::new();
+    for i in 0..45_000 {
+        list.push_str(&format!("||servidor{i}.anuncios.net^\n"));
+    }
+    for i in 0..25_000 {
+        list.push_str(&format!("/banner{i}/img_\n-publi-{i}x90.\n"));
+    }
+    let start = Instant::now();
+    let mut engine = Engine::new();
+    engine.add_list(&list, false);
+    println!(
+        "{} regras carregadas em {} ms",
+        engine.rule_count(),
+        start.elapsed().as_millis()
+    );
+    let requests = 100_000;
+    let mut blocked = 0;
+    let start = Instant::now();
+    for i in 0..requests {
+        let url = if i % 10 == 0 {
+            format!("https://servidor{}.anuncios.net/x.js", i % 45_000)
+        } else {
+            format!("https://cdn.exemplo.com/static/js/app.{i}.chunk.js?v=123&lang=pt-BR")
+        };
+        blocked += u32::from(engine.should_block(&url, "https://exemplo.com/", adblock::SCRIPT));
+    }
+    println!(
+        "{requests} pedidos verificados, {blocked} bloqueados, {:.1} microssegundos cada",
+        start.elapsed().as_secs_f64() * 1e6 / f64::from(requests)
+    );
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("bench") {
+        return bench();
+    }
+    let mut engine = Engine::new();
+    engine.add_list(include_str!("../../../listas/basico.txt"), true);
+    let mut browser = Browser::new(Store::in_memory(), Shield::new(engine));
+    let mut now = 0;
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let parts: Vec<&str> = line.splitn(4, '\t').collect();
+        let part = |i: usize| parts.get(i).copied().unwrap_or("");
+        let id: u32 = part(2).parse().unwrap_or(0);
+        now += 1;
+        let effects = match part(0) {
+            "start" => browser.start(None, now),
+            "cmd" => {
+                let command = line.split_once('\t').map_or("", |x| x.1);
+                browser.command(command, now)
+            }
+            "navigating" => browser.navigating(part(2).parse().unwrap_or(0), part(1)),
+            "started" => browser.started(id),
+            "loaded" => browser.loaded(id),
+            "title" => browser.title_changed(id, part(1)),
+            "history" => browser.history_changed(id, part(1), part(3) == "1", false),
+            "blocked" => browser.blocked(id),
+            "window" => browser.new_window(id, part(1), now),
+            "block" => {
+                let blocked = browser
+                    .shield
+                    .borrow()
+                    .blocks(part(1), part(2), kind(part(3)));
+                let _ = writeln!(out, "{{\"block\":{blocked}}}");
+                let _ = out.flush();
+                continue;
+            }
+            _ => Vec::new(),
+        };
+        let effects: Vec<String> = effects.iter().map(|e| effect_json(&browser, e)).collect();
+        let _ = writeln!(
+            out,
+            "{{\"effects\":[{}],\"state\":{}}}",
+            effects.join(","),
+            browser.state_json()
+        );
+        let _ = out.flush();
+    }
+}

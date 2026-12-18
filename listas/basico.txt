@@ -1,0 +1,68 @@
+! Lista básica do Pluma: redes de anúncios e rastreadores mais comuns.
+! Ela já vai dentro do programa. Para uma proteção completa, use também a EasyList
+! (a compilação no GitHub baixa e coloca na pasta "listas" automaticamente).
+!
+! --- Anúncios ---
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||googletagservices.com^
+||adservice.google.com^
+||adservice.google.com.br^
+||amazon-adsystem.com^
+||adnxs.com^
+||rubiconproject.com^
+||pubmatic.com^
+||openx.net^
+||criteo.com^$third-party
+||criteo.net^
+||taboola.com^$third-party
+||outbrain.com^$third-party
+||casalemedia.com^
+||indexww.com^
+||smartadserver.com^
+||adform.net^
+||yieldmo.com^
+||sharethrough.com^
+||3lift.com^
+||bidswitch.net^
+||teads.tv^$third-party
+||mgid.com^$third-party
+||revcontent.com^$third-party
+||media.net^$third-party
+||adsrvr.org^
+||serving-sys.com^
+! --- Pop-ups e redes agressivas ---
+||popads.net^
+||popcash.net^
+||propellerads.com^
+||adsterra.com^
+||onclickads.net^
+||exoclick.com^
+! --- Rastreadores ---
+||google-analytics.com^$third-party
+||scorecardresearch.com^
+||quantserve.com^
+||moatads.com^
+||adsafeprotected.com^
+||doubleverify.com^
+||hotjar.com^$third-party
+||clarity.ms^$third-party
+||mc.yandex.ru^$third-party
+||analytics.tiktok.com^
+||ads-twitter.com^
+||bat.bing.com^$third-party
+||connect.facebook.net^*/fbevents.js
+||facebook.com/tr?$third-party
+! --- Espaços de anúncio para esconder ---
+##ins.adsbygoogle
+##div[id^="div-gpt-ad"]
+##iframe[id^="google_ads_iframe"]
+##div[id^="google_ads_iframe"]
+##[data-ad-slot]
+##[id^="taboola-"]
+##.OUTBRAIN
+##.ad-banner
+##.ad-slot
+##.advertisement
+##.publicidade
