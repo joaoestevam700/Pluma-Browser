@@ -1,0 +1,49 @@
+name: Compilar o Pluma
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Atualizar o Rust
+        run: |
+          rustup update stable
+          rustc --version
+          cargo --version
+
+      - name: Testar o núcleo (bloqueador, abas, histórico)
+        run: cargo test --locked --manifest-path core/Cargo.toml
+
+      - name: Baixar as listas completas de bloqueio (EasyList e EasyPrivacy)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/Pluma/listas | Out-Null
+          Invoke-WebRequest https://easylist.to/easylist/easylist.txt -OutFile dist/Pluma/listas/easylist.txt -MaximumRetryCount 3 -RetryIntervalSec 5
+          Invoke-WebRequest https://easylist.to/easylist/easyprivacy.txt -OutFile dist/Pluma/listas/easyprivacy.txt -MaximumRetryCount 3 -RetryIntervalSec 5
+
+      - name: Compilar o Pluma
+        run: cargo build --release --locked --manifest-path app/Cargo.toml
+
+      - name: Montar a pasta final
+        shell: pwsh
+        run: |
+          Copy-Item app/target/release/pluma.exe dist/Pluma/
+          Copy-Item LEIA-ME.md dist/Pluma/
+          Compress-Archive -Path dist/Pluma -DestinationPath Pluma-windows.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Pluma-windows
+          path: Pluma-windows.zip
+          if-no-files-found: error
