@@ -1,13 +1,16 @@
 //! A janela do Windows: executa os "efeitos" pedidos pelo núcleo.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use pluma_core::adblock::Engine;
 use pluma_core::browser::{Area, Browser, Effect, Id};
+use pluma_core::downloads::DownloadState;
 use pluma_core::shield::Shield;
 use pluma_core::store::Store;
 use tao::dpi::LogicalSize;
@@ -40,6 +43,11 @@ pub enum UserEvent {
     Blocked(Id),
     NewWindow(Id, String),
     VideoFullscreen(Id, bool),
+    /// aba, número do download, endereço de origem, caminho do arquivo, tamanho (0 = não informado)
+    DownloadStarted(Id, u32, String, String, u64),
+    DownloadProgress(u32, u64, u64),
+    /// número do download, novo estado e, se falhou, o motivo ("" quando não se sabe)
+    DownloadChanged(u32, DownloadState, &'static str),
 }
 
 struct Page {
@@ -49,17 +57,44 @@ struct Page {
 }
 
 struct App {
-    // A ordem importa: as páginas são destruídas antes da janela.
+    // A ordem importa: os downloads e as páginas são destruídos antes da janela.
+    operations: webview2::Operations,
     pages: HashMap<Id, Page>,
     ui: WebView,
     context: WebContext,
     window: Window,
     browser: Browser,
     proxy: EventLoopProxy<UserEvent>,
+    download_ids: Rc<Cell<u32>>,
     clock: Instant,
     redraw: bool,
     unsaved: bool,
     quit: bool,
+}
+
+fn explorer() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("explorer.exe")
+}
+
+/// Abre o arquivo baixado com o programa padrão (o mesmo que um duplo clique).
+/// O caminho vem do registro do núcleo, nunca da barra.
+fn open_file(path: &str) {
+    let path = Path::new(path);
+    if path.is_absolute() && path.is_file() {
+        let _ = Command::new(explorer()).arg(path).spawn();
+    }
+}
+
+/// Abre a pasta do arquivo com ele selecionado.
+fn show_file(path: &str) {
+    if Path::new(path).is_absolute() && Path::new(path).exists() {
+        // `raw_arg`: o Explorer exige exatamente /select,"caminho"
+        let _ = Command::new(explorer())
+            .raw_arg(format!("/select,\"{path}\""))
+            .spawn();
+    }
 }
 
 fn error_box(text: &str) {
@@ -183,12 +218,14 @@ impl App {
         webview2::attach_shortcuts(&ui, proxy.clone())?;
 
         Ok(App {
+            operations: Rc::new(RefCell::new(HashMap::new())),
             pages: HashMap::new(),
             ui,
             context,
             window,
             browser,
             proxy,
+            download_ids: Rc::new(Cell::new(0)),
             clock: Instant::now(),
             redraw: false,
             unsaved: false,
@@ -255,6 +292,15 @@ impl App {
         webview2::attach_shortcuts(&view, self.proxy.clone())?;
         // Opcional: falta apenas em versões muito antigas do WebView2.
         let _ = webview2::enable_autofill(&view);
+        // Também opcional: se falhar, o download ainda acontece, só que sem o painel.
+        let _ = webview2::attach_downloads(
+            &view,
+            id,
+            Rc::clone(&url),
+            Rc::clone(&self.download_ids),
+            Rc::clone(&self.operations),
+            self.proxy.clone(),
+        );
         Ok(Page { view, url })
     }
 
@@ -304,8 +350,14 @@ impl App {
                     }
                 }
                 Effect::Destroy(id) => {
+                    webview2::forget_tab_downloads(&self.operations, id);
                     self.pages.remove(&id);
                 }
+                Effect::OpenFile(path) => open_file(&path),
+                Effect::ShowFile(path) => show_file(&path),
+                Effect::CancelDownload(id) => webview2::cancel_download(&self.operations, id),
+                Effect::PauseDownload(id) => webview2::pause_download(&self.operations, id),
+                Effect::ResumeDownload(id) => webview2::resume_download(&self.operations, id),
                 Effect::Show(id) => {
                     for (other, page) in &self.pages {
                         let _ = page.view.set_memory_usage_level(if *other == id {
@@ -373,6 +425,22 @@ impl App {
             UserEvent::Blocked(id) => self.browser.blocked(id),
             UserEvent::NewWindow(id, url) => self.browser.new_window(id, &url, now),
             UserEvent::VideoFullscreen(id, on) => self.browser.video_fullscreen(id, on),
+            UserEvent::DownloadStarted(tab, download, url, path, total) => {
+                self.browser.download_started(download, tab, &url, &path, total)
+            }
+            UserEvent::DownloadProgress(download, received, total) => {
+                self.browser.download_progress(download, received, total)
+            }
+            UserEvent::DownloadChanged(download, state, note) => {
+                if state.finished() {
+                    webview2::forget_download(&self.operations, download);
+                }
+                if state == DownloadState::Failed {
+                    self.browser.download_failed(download, note)
+                } else {
+                    self.browser.download_state(download, state)
+                }
+            }
         };
         self.unsaved = true;
         self.apply(effects);
@@ -463,6 +531,7 @@ pub fn run() {
         }
         if app.quit {
             app.browser.save();
+            app.operations.borrow_mut().clear();
             app.pages.clear();
             *control_flow = ControlFlow::Exit;
         }

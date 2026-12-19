@@ -25,7 +25,7 @@ const ask = (...parts) => new Promise(resolve => {
 const WIDTH = 1180, BAR = 84, PAGE = 596;
 let browser, ui, state, visible;
 const tabs = new Map();
-const log = { allowed: [], blocked: [] };
+const log = { allowed: [], blocked: [], actions: [] };
 const errors = [];
 
 const NEWS = `<!doctype html><meta charset="utf-8"><title>Jornal Exemplo</title>
@@ -119,6 +119,9 @@ async function run(effect) {
     case 'show': visible = effect.id; return;
     case 'reload': tab.page.reload().catch(() => {}); return;
     case 'cosmetic': if (effect.script && tab) await tab.page.evaluate(effect.script).catch(() => {}); return;
+    // a parte do Windows é que abre arquivos e controla o download; aqui só se anota o pedido
+    case 'open-file': case 'show-file': case 'cancel-download': case 'pause-download': case 'resume-download':
+      log.actions.push(effect); return;
     case 'ui': return ui.evaluate(effect.script);
     case 'focus-address': return ui.evaluate(() => window.Pluma.focusAddress());
     case 'layout': return ui.setViewportSize({ width: WIDTH, height: state.panel ? BAR + PAGE : BAR });
@@ -238,6 +241,84 @@ const step = text => console.log('ok -', text);
   await ui.keyboard.press('Escape');
   await until('painel fechado', () => state.panel === '');
   step('configurações e tecla Esc');
+
+  // ----- downloads: a parte do Windows avisa o núcleo, aqui o teste faz esse papel -----
+  const FILE = 'C:\\Users\\ana\\Downloads\\relatório.pdf';
+  const row = text => ui.locator('.download').filter({ hasText: text });
+  const button = (name, scope = ui) => scope.getByRole('button', { name, exact: true });
+  const status = () => ui.textContent('.download .address');
+  await send('dl-start', 1, visible, 'https://site.exemplo.com/a.pdf', FILE, 1000);
+  await until('contador de downloads', async () => (await ui.textContent('#dlcount')) === '1');
+  assert.equal(await ui.locator('#downloads.busy').count(), 1);
+  await ui.click('#downloads');
+  await until('painel de downloads', () => ui.locator('.download').count().then(n => n === 1));
+  assert.equal(await ui.textContent('.download .title'), 'relatório.pdf');
+  assert.match(await status(), /^Baixando… 0%/);
+  step('download aparece no botão (contador) e no painel');
+
+  // o progresso chega várias vezes por segundo: os botões não podem ser recriados
+  const pause = await button('Pausar').elementHandle();
+  await send('dl-progress', 1, 500, 1000);
+  await until('50%', async () => /50%/.test(await status()));
+  assert.equal(await ui.locator('.download progress').evaluate(p => p.value), 50);
+  assert.equal(await pause.evaluate(b => b.isConnected), true);
+  step('progresso atualiza no lugar, sem recriar os botões');
+  await screenshot('6-downloads');
+
+  await button('Pausar').click();
+  await until('pausado', async () => /^Pausado/.test(await status()));
+  assert.deepEqual(log.actions.at(-1), { t: 'pause-download', id: 1 });
+  assert.equal(await button('Pausar').isVisible(), false);
+  await button('Continuar').click();
+  await until('continuando', async () => /^Baixando/.test(await status()));
+  assert.deepEqual(log.actions.at(-1), { t: 'resume-download', id: 1 });
+  step('pausar e continuar');
+
+  await send('dl-progress', 1, 1000, 1000);
+  await send('dl-state', 1, 'done');
+  await until('concluído', async () => /^Concluído/.test(await status()));
+  assert.equal(await ui.locator('.download progress').isVisible(), false);
+  assert.equal(await button('Cancelar').isVisible(), false);
+  assert.equal(await ui.textContent('#dlcount'), '');
+  await button('Abrir').click();
+  assert.deepEqual(log.actions.at(-1), { t: 'open-file', path: FILE });
+  await button('Mostrar na pasta').click();
+  assert.deepEqual(log.actions.at(-1), { t: 'show-file', path: FILE });
+  step('concluído: abrir e mostrar na pasta pedem o caminho guardado pelo núcleo');
+
+  // nome de arquivo vem da internet: é texto, nunca HTML
+  const tabs0 = await ui.locator('.tab').count();
+  await send('dl-start', 2, visible, 'https://x.exemplo.com/', 'C:\\D\\' + HOSTILE + '.zip', 0);
+  await until('segundo download', () => ui.locator('.download').count().then(n => n === 2));
+  assert.equal(await ui.locator('.download img').count(), 0);
+  assert.equal(await ui.locator('.download .title').first().textContent(), HOSTILE + '.zip');
+  assert.equal(await ui.locator('.tab').count(), tabs0);
+  assert.match(await ui.locator('.download .address').first().textContent(), /^Baixando… 0 B$/);
+  step('nome de arquivo malicioso aparece como texto; tamanho desconhecido é aceito');
+
+  // falha mostra o motivo (texto vindo de fora também é só texto)
+  await send('dl-start', 3, visible, 'https://x.exemplo.com/c', 'C:\\D\\grande.iso', 0);
+  await send('dl-fail', 3, 'sem espaço no disco');
+  await until('falha com motivo', async () =>
+    (await row('grande.iso').locator('.address').textContent()) === 'Interrompido: sem espaço no disco');
+  assert.equal(await row('grande.iso').getByRole('button', { name: 'Cancelar' }).isVisible(), false);
+  assert.equal(await row('grande.iso').getByRole('button', { name: 'Remover' }).isVisible(), true);
+  step('download que falha mostra o motivo e oferece remover');
+
+  // "Limpar concluídos" não mexe no que ainda está baixando
+  await button('Limpar concluídos').click();
+  await until('limpou o concluído', () => ui.locator('.download').count().then(n => n === 1));
+  assert.equal(await ui.locator('.download .title').textContent(), HOSTILE + '.zip');
+  await button('Cancelar').click();
+  assert.deepEqual(log.actions.at(-1), { t: 'cancel-download', id: 2 });
+  await until('cancelado', async () => (await status()) === 'Cancelado');
+  await button('Remover').click();
+  await until('lista vazia', () => ui.locator('.download').count().then(n => n === 0));
+  assert.equal(await ui.locator('.empty').isVisible(), true);
+  step('limpar, cancelar e remover');
+
+  await ui.keyboard.press('Escape');
+  await until('painel fechado', () => state.panel === '');
 
   assert.deepEqual(errors, []);
   console.log(`\nTUDO CERTO. Pedidos bloqueados: ${log.blocked.length}; liberados: ${log.allowed.length}.`);

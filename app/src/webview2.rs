@@ -1,20 +1,24 @@
 //! Chamadas diretas ao WebView2, para o que a biblioteca `wry` não oferece:
 //! bloquear pedidos de rede, atalhos de teclado, histórico e tela cheia de vídeo.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use pluma_core::adblock;
 use pluma_core::browser::Id;
+use pluma_core::downloads::{free_path, DownloadState};
 use pluma_core::shield::Shield;
 use pluma_core::shortcuts;
 use tao::event_loop::EventLoopProxy;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
-    HistoryChangedEventHandler, WebResourceRequestedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
+    HistoryChangedEventHandler, StateChangedEventHandler, WebResourceRequestedEventHandler,
 };
-use windows::core::{w, Interface, Result, BOOL, PWSTR};
+use windows::core::{w, Interface, Result, BOOL, HSTRING, PWSTR};
 use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
@@ -173,6 +177,205 @@ pub fn attach_shortcuts(view: &WebView, proxy: EventLoopProxy<UserEvent>) -> Res
         let mut token = 0i64;
         controller.add_AcceleratorKeyPressed(&handler, &mut token)
     }
+}
+
+/// Downloads em andamento, para pausar, continuar e cancelar. Cada um guarda a aba de origem.
+/// Fica só no fio da janela (nunca é enviado entre fios), como as outras partilhas com `Rc`.
+pub type Operations = Rc<RefCell<HashMap<u32, (Id, ICoreWebView2DownloadOperation)>>>;
+
+/// Assume os downloads da página: escolhe um nome livre, avisa o núcleo e acompanha o
+/// progresso. Com `SetHandled`, a janelinha padrão do WebView2 não aparece; o painel
+/// Downloads do Pluma faz esse papel. O arquivo vai para a pasta que o próprio WebView2
+/// propõe (Downloads do usuário).
+pub fn attach_downloads(
+    view: &WebView,
+    id: Id,
+    page: Rc<RefCell<String>>,
+    counter: Rc<Cell<u32>>,
+    operations: Operations,
+    proxy: EventLoopProxy<UserEvent>,
+) -> Result<()> {
+    let core = view.webview().cast::<ICoreWebView2_4>()?;
+    unsafe {
+        let handler = DownloadStartingEventHandler::create(Box::new(move |sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            let operation = args.DownloadOperation()?;
+
+            let mut uri = PWSTR::null();
+            operation.Uri(&mut uri)?;
+            let uri = take_pwstr(uri);
+
+            let mut proposed = PWSTR::null();
+            args.ResultFilePath(&mut proposed)?;
+            let proposed = take_pwstr(proposed);
+            let path = free_path(&proposed, |p| std::path::Path::new(p).exists());
+            if !path.is_empty() {
+                let _ = args.SetResultFilePath(&HSTRING::from(path.as_str()));
+            }
+            let _ = args.SetHandled(true);
+
+            // Um link que vira download não troca a página. O bloqueador compara os pedidos
+            // com o endereço da página, então ele volta a ser o endereço que está de fato aberto.
+            if let Some(core) = sender {
+                let mut source = PWSTR::null();
+                if core.Source(&mut source).is_ok() {
+                    let source = take_pwstr(source);
+                    if pluma_core::browser::is_web(&source) {
+                        if let Ok(mut page) = page.try_borrow_mut() {
+                            page.clone_from(&source);
+                        }
+                    }
+                }
+            }
+
+            let mut total = 0i64;
+            operation.TotalBytesToReceive(&mut total)?;
+            let download = counter.get() + 1;
+            counter.set(download);
+            operations
+                .borrow_mut()
+                .insert(download, (id, operation.clone()));
+            let _ = proxy.send_event(UserEvent::DownloadStarted(
+                id,
+                download,
+                uri,
+                path,
+                total.max(0) as u64,
+            ));
+
+            // Progresso: no máximo 4 avisos por segundo.
+            let progress_proxy = proxy.clone();
+            let mut last: Option<Instant> = None;
+            let progress = BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
+                let Some(op) = op else { return Ok(()) };
+                let now = Instant::now();
+                if last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)) {
+                    return Ok(());
+                }
+                last = Some(now);
+                let (mut received, mut total) = (0i64, 0i64);
+                op.BytesReceived(&mut received)?;
+                op.TotalBytesToReceive(&mut total)?;
+                let _ = progress_proxy.send_event(UserEvent::DownloadProgress(
+                    download,
+                    received.max(0) as u64,
+                    total.max(0) as u64,
+                ));
+                Ok(())
+            }));
+            let mut token = 0i64;
+            operation.add_BytesReceivedChanged(&progress, &mut token)?;
+
+            // Pausa, cancelamento e conclusão chegam como mudança de estado.
+            let state_proxy = proxy.clone();
+            let changed = StateChangedEventHandler::create(Box::new(move |op, _| {
+                let Some(op) = op else { return Ok(()) };
+                let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                op.State(&mut state)?;
+                let mut note = "";
+                let mapped = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                    // o último pedaço pode não ter gerado aviso de progresso
+                    let (mut received, mut total) = (0i64, 0i64);
+                    op.BytesReceived(&mut received)?;
+                    op.TotalBytesToReceive(&mut total)?;
+                    let _ = state_proxy.send_event(UserEvent::DownloadProgress(
+                        download,
+                        received.max(0) as u64,
+                        total.max(0) as u64,
+                    ));
+                    DownloadState::Done
+                } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                    op.InterruptReason(&mut reason)?;
+                    if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+                        DownloadState::Paused
+                    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                        DownloadState::Cancelled
+                    } else {
+                        note = failure_note(reason);
+                        DownloadState::Failed
+                    }
+                } else {
+                    DownloadState::Active
+                };
+                let _ =
+                    state_proxy.send_event(UserEvent::DownloadChanged(download, mapped, note));
+                Ok(())
+            }));
+            operation.add_StateChanged(&changed, &mut token)
+        }));
+        let mut token = 0i64;
+        core.add_DownloadStarting(&handler, &mut token)
+    }
+}
+
+/// O motivo de um download interrompido, em palavras que o usuário entende.
+fn failure_note(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> &'static str {
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED => {
+            "sem permissão para gravar na pasta"
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE => "sem espaço no disco",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG => {
+            "nome do arquivo longo demais"
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE => {
+            "arquivo grande demais para o disco"
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED => {
+            "bloqueado pela segurança do Windows"
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN => "falha de conexão",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED => {
+            "o site não autorizou o download"
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNEXPECTED_RESPONSE
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM => {
+            "o servidor respondeu com erro"
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN => "o navegador foi fechado",
+        _ => "",
+    }
+}
+
+fn find_operation(operations: &Operations, id: u32) -> Option<ICoreWebView2DownloadOperation> {
+    operations.borrow().get(&id).map(|(_, op)| op.clone())
+}
+
+pub fn pause_download(operations: &Operations, id: u32) {
+    if let Some(op) = find_operation(operations, id) {
+        let _ = unsafe { op.Pause() };
+    }
+}
+
+pub fn resume_download(operations: &Operations, id: u32) {
+    if let Some(op) = find_operation(operations, id) {
+        let _ = unsafe { op.Resume() };
+    }
+}
+
+pub fn cancel_download(operations: &Operations, id: u32) {
+    if let Some(op) = find_operation(operations, id) {
+        let _ = unsafe { op.Cancel() };
+    }
+}
+
+/// O download terminou (ou foi cancelado): não precisa mais ser controlado.
+pub fn forget_download(operations: &Operations, id: u32) {
+    operations.borrow_mut().remove(&id);
+}
+
+/// A página foi destruída: os downloads dela também.
+pub fn forget_tab_downloads(operations: &Operations, tab: Id) {
+    operations.borrow_mut().retain(|_, (owner, _)| *owner != tab);
 }
 
 /// Liga o salvamento de senhas e o preenchimento de formulários.

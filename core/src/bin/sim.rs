@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use pluma_core::adblock::{self, Engine};
 use pluma_core::browser::{Browser, Effect};
+use pluma_core::downloads::DownloadState;
 use pluma_core::shield::Shield;
 use pluma_core::store::Store;
 use pluma_core::text::json;
@@ -46,6 +47,11 @@ fn effect_json(browser: &Browser, effect: &Effect) -> String {
                 json(&script.unwrap_or_default())
             )
         }
+        Effect::OpenFile(path) => format!("{{\"t\":\"open-file\",\"path\":{}}}", json(path)),
+        Effect::ShowFile(path) => format!("{{\"t\":\"show-file\",\"path\":{}}}", json(path)),
+        Effect::CancelDownload(id) => simple("cancel-download", *id),
+        Effect::PauseDownload(id) => simple("pause-download", *id),
+        Effect::ResumeDownload(id) => simple("resume-download", *id),
         Effect::UiScript(script) => format!("{{\"t\":\"ui\",\"script\":{}}}", json(script)),
         Effect::FocusAddress => "{\"t\":\"focus-address\"}".into(),
         Effect::Layout => "{\"t\":\"layout\"}".into(),
@@ -130,6 +136,35 @@ fn main() {
             "title" => browser.title_changed(id, part(1)),
             "history" => browser.history_changed(id, part(1), part(3) == "1", false),
             "blocked" => browser.blocked(id),
+            // downloads: dl-start <id> <aba> <endereço> <caminho> <total>
+            //            dl-progress <id> <recebido> <total>   dl-state <id> <estado>
+            //            dl-fail <id> <motivo>
+            "dl-start" | "dl-progress" | "dl-state" | "dl-fail" => {
+                let all: Vec<&str> = line.split('\t').collect();
+                let number = |i: usize| all.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let text = |i: usize| all.get(i).copied().unwrap_or("");
+                match all[0] {
+                    "dl-start" => browser.download_started(
+                        number(1) as u32,
+                        number(2) as u32,
+                        text(3),
+                        text(4),
+                        number(5),
+                    ),
+                    "dl-progress" => browser.download_progress(number(1) as u32, number(2), number(3)),
+                    "dl-fail" => browser.download_failed(number(1) as u32, text(2)),
+                    _ => {
+                        let state = match text(2) {
+                            "done" => DownloadState::Done,
+                            "paused" => DownloadState::Paused,
+                            "cancelled" => DownloadState::Cancelled,
+                            "failed" => DownloadState::Failed,
+                            _ => DownloadState::Active,
+                        };
+                        browser.download_state(number(1) as u32, state)
+                    }
+                }
+            }
             "window" => browser.new_window(id, part(1), now),
             "block" => {
                 let blocked = browser

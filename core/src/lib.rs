@@ -4,6 +4,7 @@
 
 pub mod adblock;
 pub mod browser;
+pub mod downloads;
 pub mod shield;
 pub mod shortcuts;
 pub mod store;

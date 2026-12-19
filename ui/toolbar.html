@@ -65,6 +65,14 @@ select{padding:5px 8px;border-radius:8px;border:1px solid var(--line);background
 dl{display:grid;grid-template-columns:auto 1fr;gap:6px 18px;margin-top:20px}
 dt{font-weight:600;white-space:nowrap}
 dd{color:var(--muted)}
+#dlcount{font-variant-numeric:tabular-nums;font-size:12px}
+#downloads.busy{color:var(--accent)}
+.download{padding:10px 4px}
+.download .info{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+.download progress{width:100%;height:6px;accent-color:var(--accent)}
+.actions{flex:none;display:flex;gap:6px}
+.btn.small{padding:3px 10px;font-size:12px}
+.tag{margin-right:6px;padding:0 6px;border-radius:6px;background:var(--private);color:var(--ink);font-size:11px}
 </style>
 </head>
 <body>
@@ -86,6 +94,7 @@ dd{color:var(--muted)}
     <button class="icon" id="shield" aria-label="Bloqueador neste site"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/></svg><span id="count"></span></button>
     <button class="icon" id="history" title="Histórico (Ctrl+H)" aria-label="Histórico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg></button>
     <button class="icon" id="bookmarks" title="Favoritos (Ctrl+Shift+O)" aria-label="Favoritos"><svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z"/></svg></button>
+    <button class="icon" id="downloads" title="Downloads (Ctrl+J)" aria-label="Downloads"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg><span id="dlcount"></span></button>
     <button class="icon" id="settings" title="Configurações" aria-label="Configurações"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
   </div>
 </header>
@@ -173,6 +182,108 @@ function listPage(page, s) {
   page.append(head, search, list);
 }
 
+// ----- Downloads -----
+// A lista é atualizada no lugar (sem recriar os botões): o progresso chega várias vezes por
+// segundo e recriar os botões faria um clique perdido se caísse entre apertar e soltar o mouse.
+let downloadsView = null;
+
+function formatSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes, i = -1;
+  do { value /= 1024; i++; } while (value >= 1024 && i < units.length - 1);
+  return value.toLocaleString('pt-BR', { maximumFractionDigits: value < 10 ? 1 : 0 }) + ' ' + units[i];
+}
+
+function downloadPercent(d) {
+  return d.total ? Math.min(100, Math.floor(d.received * 100 / d.total)) : null;
+}
+
+function downloadStatus(d) {
+  const percent = downloadPercent(d);
+  const size = d.total ? `${formatSize(d.received)} de ${formatSize(d.total)}` : formatSize(d.received);
+  switch (d.state) {
+    case 'active': return percent === null ? `Baixando… ${size}` : `Baixando… ${percent}% (${size})`;
+    case 'paused': return `Pausado (${size})`;
+    case 'done': return `Concluído (${formatSize(d.total || d.received)})`;
+    case 'failed': return d.note ? `Interrompido: ${d.note}` : 'Interrompido';
+    default: return 'Cancelado';
+  }
+}
+
+function downloadRow(id) {
+  const row = el('div', { class: 'row download' });
+  const info = el('div', { class: 'info' });
+  const name = el('span', { class: 'title' });
+  const bar = el('progress', { max: '100' });
+  const status = el('span', { class: 'address' });
+  info.append(name, bar, status);
+  const actions = el('div', { class: 'actions' });
+  const button = (label, command) => {
+    const b = el('button', { class: 'btn small' }, label);
+    b.onclick = () => send(command, id);
+    actions.append(b);
+    return b;
+  };
+  const buttons = {
+    pause: button('Pausar', 'download-pause'),
+    resume: button('Continuar', 'download-resume'),
+    cancel: button('Cancelar', 'download-cancel'),
+    open: button('Abrir', 'download-open'),
+    show: button('Mostrar na pasta', 'download-show'),
+    remove: button('Remover', 'download-remove')
+  };
+  row.append(info, actions);
+  return { row, name, bar, status, buttons };
+}
+
+function fillDownload(r, d) {
+  // nome e caminho vêm da internet: sempre textContent
+  r.name.textContent = d.name;
+  r.row.title = d.path;
+  const percent = downloadPercent(d);
+  r.bar.hidden = d.state !== 'active' && d.state !== 'paused';
+  if (percent === null) r.bar.removeAttribute('value'); else r.bar.value = percent;
+  r.status.replaceChildren(...(d.private ? [el('span', { class: 'tag' }, 'Anônima')] : []), downloadStatus(d));
+  const live = d.state === 'active' || d.state === 'paused';
+  r.buttons.pause.hidden = d.state !== 'active';
+  r.buttons.resume.hidden = d.state !== 'paused';
+  r.buttons.cancel.hidden = !live;
+  r.buttons.open.hidden = d.state !== 'done';
+  r.buttons.show.hidden = d.state !== 'done';
+  r.buttons.remove.hidden = live;
+}
+
+function downloadsPage(page) {
+  const head = el('div', { class: 'head' });
+  const clear = el('button', { class: 'btn', id: 'clear-downloads' }, 'Limpar concluídos');
+  clear.onclick = () => send('download-clear');
+  const close = el('button', { class: 'btn' }, 'Fechar');
+  close.onclick = () => send('panel', 'none');
+  head.append(el('h1', {}, 'Downloads'), clear, close);
+  const list = el('div', { id: 'download-list' });
+  const empty = el('p', { class: 'empty' }, 'Os arquivos que você baixar aparecem aqui.');
+  page.append(head, list, empty);
+  downloadsView = { list, empty, rows: new Map() };
+}
+
+function updateDownloads(items) {
+  const view = downloadsView;
+  if (!view) return;
+  const seen = new Set();
+  [...items].reverse().forEach((d, index) => {
+    seen.add(d.id);
+    let r = view.rows.get(d.id);
+    if (!r) { r = downloadRow(d.id); view.rows.set(d.id, r); }
+    fillDownload(r, d);
+    if (view.list.children[index] !== r.row) view.list.insertBefore(r.row, view.list.children[index] || null);
+  });
+  for (const [id, r] of view.rows) {
+    if (!seen.has(id)) { r.row.remove(); view.rows.delete(id); }
+  }
+  view.empty.hidden = items.length > 0;
+}
+
 function setting(title, help, control) {
   const row = el('label', { class: 'setting' });
   const text = el('span', {}, title);
@@ -207,7 +318,7 @@ function settingsPage(page, s) {
   for (const [keys, what] of [
     ['Ctrl+T', 'Nova aba'], ['Ctrl+Shift+N', 'Aba anônima'], ['Ctrl+W', 'Fechar aba'],
     ['Ctrl+Shift+T', 'Reabrir aba fechada'], ['Ctrl+Tab', 'Próxima aba'], ['Ctrl+L', 'Ir para o endereço'],
-    ['Ctrl+D', 'Favoritar'], ['Ctrl+H', 'Histórico'], ['Ctrl+F', 'Procurar na página'],
+    ['Ctrl+D', 'Favoritar'], ['Ctrl+H', 'Histórico'], ['Ctrl+J', 'Downloads'], ['Ctrl+F', 'Procurar na página'],
     ['Ctrl + / −', 'Zoom'], ['F11', 'Tela cheia']
   ]) shortcuts.append(el('dt', {}, keys), el('dd', {}, what));
   page.append(
@@ -226,13 +337,20 @@ function settingsPage(page, s) {
 
 function drawPanel(s) {
   $('panel').hidden = !s.panel;
-  const key = s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep]) : '';
-  if (key === drawnPanel) return;
-  drawnPanel = key;
-  if (!s.panel) return $('panel').replaceChildren();
-  const page = el('div', { class: 'page' });
-  if (s.panel === 'settings') settingsPage(page, s); else listPage(page, s);
-  $('panel').replaceChildren(page);
+  // Downloads muda o tempo todo: a página é montada uma vez e depois só atualizada no lugar.
+  const key = s.panel === 'downloads' ? 'downloads'
+    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep]) : '';
+  if (key !== drawnPanel) {
+    drawnPanel = key;
+    downloadsView = null;
+    if (!s.panel) return $('panel').replaceChildren();
+    const page = el('div', { class: 'page' });
+    if (s.panel === 'settings') settingsPage(page, s);
+    else if (s.panel === 'downloads') downloadsPage(page);
+    else listPage(page, s);
+    $('panel').replaceChildren(page);
+  }
+  if (s.panel === 'downloads') updateDownloads(s.downloads);
 }
 
 window.Pluma = {
@@ -255,7 +373,12 @@ window.Pluma = {
       : on ? `${s.blocked} bloqueados nesta página. Clique para desligar neste site.`
       : 'Bloqueador desligado neste site. Clique para ligar.';
     $('count').textContent = !on ? 'off' : s.blocked > 999 ? '999+' : s.blocked || '';
-    for (const name of ['history', 'bookmarks', 'settings']) $(name).classList.toggle('on', s.panel === name);
+    for (const name of ['history', 'bookmarks', 'downloads', 'settings']) $(name).classList.toggle('on', s.panel === name);
+    $('dlcount').textContent = s.dlActive || '';
+    $('downloads').classList.toggle('busy', s.dlActive > 0);
+    $('downloads').title = s.dlActive > 0
+      ? `${s.dlActive} ${s.dlActive === 1 ? 'download em andamento' : 'downloads em andamento'} (Ctrl+J)`
+      : 'Downloads (Ctrl+J)';
     drawPanel(s);
   },
   focusAddress() {
@@ -270,7 +393,7 @@ window.Pluma = {
 $('new').onclick = () => send('new');
 for (const name of ['back', 'forward', 'reload', 'home', 'shield']) $(name).onclick = () => send(name);
 $('star').onclick = () => send('bookmark');
-for (const name of ['history', 'bookmarks', 'settings']) $(name).onclick = () => send('panel', name);
+for (const name of ['history', 'bookmarks', 'downloads', 'settings']) $(name).onclick = () => send('panel', name);
 $('strip').ondblclick = event => { if (event.target.id === 'strip') send('new'); };
 
 $('go').onsubmit = event => {

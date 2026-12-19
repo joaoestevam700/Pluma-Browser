@@ -8,6 +8,7 @@ Sem IA, sem conta, sem coleta de dados: tudo fica na sua pasta `%LOCALAPPDATA%\P
 - Abas (Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab, Ctrl+1 a 9), abas anônimas (Ctrl+Shift+N)
 - Barra de endereço que também pesquisa (DuckDuckGo, Google, Bing ou Brave) com sugestões do histórico e dos favoritos
 - Favoritos (Ctrl+D), histórico (Ctrl+H) com filtro, restauração das abas na próxima abertura
+- **Downloads** (Ctrl+J): o botão da barra mostra quantos estão em andamento; o painel lista os arquivos com progresso e permite pausar, continuar, cancelar, abrir e mostrar na pasta. Os arquivos vão para a pasta Downloads do Windows; se já existir um com o mesmo nome, o novo recebe `(1)`, `(2)`... A lista vale só até fechar o navegador
 - **Bloqueador de anúncios e rastreadores**: lê listas no formato EasyList e hosts; esconde os espaços vazios; contador por página; liga e desliga por site
 - **Abas em repouso**: abas paradas há 15 minutos (ajustável) liberam a memória e recarregam quando você volta. Nunca dormem se estiverem tocando áudio
 - Pop-ups de anúncio bloqueados; links que pedem janela nova abrem em aba
@@ -56,6 +57,7 @@ O programa fica em `app\target\release\pluma.exe`.
 
 ## Limitações desta primeira versão
 
+- Uma aba com download em andamento não entra em repouso, e fechar essa aba interrompe o download.
 - Não há extensões, sincronização entre aparelhos, gerenciador de senhas próprio (o Windows/Edge oferece salvar senhas) nem DRM de streaming garantido.
 - O bloqueador não entende regras avançadas das listas (expressões regulares, `redirect`, `scriptlet`). Elas são ignoradas, nunca adivinhadas, então anúncios em vídeo dentro do YouTube não são tratados.
 - Aba anônima apaga cookies ao fechar, mas seu provedor e os sites ainda veem sua navegação.

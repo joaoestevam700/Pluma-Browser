@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::downloads::{file_name, Download, DownloadState};
 use crate::shield::Shield;
 use crate::store::{Entry, Store};
 use crate::text::{html, json};
@@ -33,6 +34,10 @@ pub struct Tab {
     /// `false` quando a aba está dormindo (sem página na memória).
     pub awake: bool,
     pub idle_since: u64,
+    /// Endereço e título de antes da navegação em andamento. Servem para desfazer a mudança
+    /// quando a navegação vira um download (a página continua a mesma).
+    pub previous: String,
+    pub previous_title: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,6 +45,7 @@ pub enum Panel {
     Closed,
     History,
     Bookmarks,
+    Downloads,
     Settings,
 }
 
@@ -49,6 +55,7 @@ impl Panel {
             Panel::Closed => "",
             Panel::History => "history",
             Panel::Bookmarks => "bookmarks",
+            Panel::Downloads => "downloads",
             Panel::Settings => "settings",
         }
     }
@@ -70,6 +77,13 @@ pub enum Effect {
     UiScript(String),
     /// Esconder anúncios na página.
     Cosmetic(Id),
+    /// Abrir o arquivo baixado com o programa padrão do Windows.
+    OpenFile(String),
+    /// Mostrar o arquivo baixado na pasta.
+    ShowFile(String),
+    CancelDownload(u32),
+    PauseDownload(u32),
+    ResumeDownload(u32),
     Layout,
     Render,
     Quit,
@@ -93,6 +107,8 @@ pub struct Browser {
     pub window_fullscreen: bool,
     pub store: Store,
     pub shield: Rc<RefCell<Shield>>,
+    /// Só na memória: some quando o navegador fecha.
+    pub downloads: Vec<Download>,
 }
 
 /// Endereços que aparecem na barra. `about:`, `data:`, `mailto:` e afins não mudam a aba.
@@ -117,6 +133,7 @@ impl Browser {
             window_fullscreen: false,
             store,
             shield: Rc::new(RefCell::new(shield)),
+            downloads: Vec::new(),
         }
     }
 
@@ -152,6 +169,8 @@ impl Browser {
             can_forward: false,
             awake: false,
             idle_since: 0,
+            previous: String::new(),
+            previous_title: String::new(),
         });
         id
     }
@@ -221,6 +240,12 @@ impl Browser {
             return Vec::new();
         };
         let tab = self.tabs.remove(index);
+        // Fechar a aba derruba a página, e com ela os downloads que ela estava fazendo.
+        for d in &mut self.downloads {
+            if d.tab == id && !d.state.finished() {
+                d.state = DownloadState::Failed;
+            }
+        }
         if !tab.private && !tab.url.is_empty() {
             self.closed.push(Entry {
                 url: tab.url,
@@ -254,6 +279,10 @@ impl Browser {
         let Some(tab) = self.tab_mut(id) else {
             return Vec::new();
         };
+        if !tab.loading {
+            tab.previous = tab.url.clone();
+            tab.previous_title = tab.title.clone();
+        }
         tab.title = url::host(&target);
         tab.url = target.clone();
         tab.loading = true;
@@ -383,6 +412,7 @@ impl Browser {
                 let wanted = match arg {
                     "history" => Panel::History,
                     "bookmarks" => Panel::Bookmarks,
+                    "downloads" => Panel::Downloads,
                     "settings" => Panel::Settings,
                     _ => Panel::Closed,
                 };
@@ -440,8 +470,159 @@ impl Browser {
                 self.window_fullscreen = !self.window_fullscreen;
                 vec![Effect::Layout]
             }
+            "download-cancel" | "download-pause" | "download-resume" | "download-open"
+            | "download-show" | "download-remove" => match arg.parse() {
+                Ok(download) => self.download_command(name, download),
+                Err(_) => Vec::new(),
+            },
+            "download-clear" => {
+                self.downloads.retain(|d| !d.state.finished());
+                vec![Effect::Render]
+            }
             _ => Vec::new(),
         }
+    }
+
+    // ----- downloads -----
+
+    /// Comandos da lista de downloads. Cada um só vale no estado em que faz sentido:
+    /// só arquivos concluídos abrem, só os parados ou em andamento cancelam, e assim por diante.
+    /// O caminho do arquivo vem do registro guardado aqui, nunca da barra.
+    fn download_command(&mut self, name: &str, id: u32) -> Vec<Effect> {
+        let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) else {
+            return Vec::new();
+        };
+        match (name, d.state) {
+            ("download-cancel", DownloadState::Active | DownloadState::Paused) => {
+                d.state = DownloadState::Cancelled;
+                vec![Effect::CancelDownload(id), Effect::Render]
+            }
+            ("download-pause", DownloadState::Active) => {
+                d.state = DownloadState::Paused;
+                vec![Effect::PauseDownload(id), Effect::Render]
+            }
+            ("download-resume", DownloadState::Paused) => {
+                d.state = DownloadState::Active;
+                vec![Effect::ResumeDownload(id), Effect::Render]
+            }
+            ("download-open", DownloadState::Done) => vec![Effect::OpenFile(d.path.clone())],
+            ("download-show", DownloadState::Done) => vec![Effect::ShowFile(d.path.clone())],
+            ("download-remove", state) if state.finished() => {
+                self.downloads.retain(|d| d.id != id);
+                vec![Effect::Render]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Um download começou. `id` é escolhido por quem chama (a janela) e identifica o
+    /// download nos eventos seguintes.
+    pub fn download_started(
+        &mut self,
+        id: u32,
+        tab: Id,
+        url: &str,
+        path: &str,
+        total: u64,
+    ) -> Vec<Effect> {
+        if self.downloads.iter().any(|d| d.id == id) {
+            return Vec::new();
+        }
+        let private = self.tab(tab).is_some_and(|t| t.private);
+        if let Some(t) = self.tab_mut(tab) {
+            // Um link que vira download não troca a página. Se a barra já mostrava o endereço
+            // do arquivo, volta ao de antes (senão a sessão salvaria o endereço do arquivo).
+            if t.loading {
+                t.loading = false;
+                t.url = std::mem::take(&mut t.previous);
+                t.title = std::mem::take(&mut t.previous_title);
+                if t.title.is_empty() {
+                    t.title = match (t.url.is_empty(), private) {
+                        (true, true) => PRIVATE_TAB_TITLE.to_string(),
+                        (true, false) => NEW_TAB_TITLE.to_string(),
+                        (false, _) => url::host(&t.url),
+                    };
+                }
+            }
+        }
+        let name = match file_name(path) {
+            "" => "arquivo",
+            name => name,
+        };
+        self.downloads.push(Download {
+            id,
+            tab,
+            name: name.to_string(),
+            path: path.to_string(),
+            url: url.to_string(),
+            received: 0,
+            total,
+            state: DownloadState::Active,
+            private,
+            note: String::new(),
+        });
+        // A lista não cresce sem limite: sai o concluído mais antigo.
+        while self.downloads.len() > 100 {
+            match self.downloads.iter().position(|d| d.state.finished()) {
+                Some(i) => {
+                    self.downloads.remove(i);
+                }
+                None => break,
+            }
+        }
+        vec![Effect::Render]
+    }
+
+    pub fn download_progress(&mut self, id: u32, received: u64, total: u64) -> Vec<Effect> {
+        let Some(d) = self
+            .downloads
+            .iter_mut()
+            .find(|d| d.id == id && d.state == DownloadState::Active)
+        else {
+            return Vec::new();
+        };
+        d.received = received;
+        if total > 0 {
+            d.total = total;
+        }
+        vec![Effect::Render]
+    }
+
+    /// O WebView2 avisou que o estado mudou. Concluído, falho e cancelado não mudam mais.
+    pub fn download_state(&mut self, id: u32, state: DownloadState) -> Vec<Effect> {
+        let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) else {
+            return Vec::new();
+        };
+        if d.state.finished() {
+            return Vec::new();
+        }
+        d.state = state;
+        if state == DownloadState::Done {
+            if d.total == 0 {
+                d.total = d.received;
+            } else {
+                d.received = d.total;
+            }
+        }
+        vec![Effect::Render]
+    }
+
+    /// O download falhou. `note` explica o motivo (pode ser vazio) e aparece no painel.
+    pub fn download_failed(&mut self, id: u32, note: &str) -> Vec<Effect> {
+        let effects = self.download_state(id, DownloadState::Failed);
+        if !effects.is_empty() {
+            if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                d.note = crate::text::one_line(note);
+            }
+        }
+        effects
+    }
+
+    /// Download em andamento ou pausado nesta aba? Fechar a página o derrubaria.
+    fn downloading(&self, tab: Id) -> bool {
+        self.downloads
+            .iter()
+            .any(|d| d.tab == tab && !d.state.finished())
     }
 
     // ----- eventos vindos das páginas -----
@@ -450,6 +631,10 @@ impl Browser {
     pub fn navigating(&mut self, id: Id, url: &str) -> Vec<Effect> {
         match self.tab_mut(id) {
             Some(t) if is_web(url) => {
+                if !t.loading {
+                    t.previous = t.url.clone();
+                    t.previous_title = t.title.clone();
+                }
                 if t.url != url {
                     t.title = url::host(url);
                     t.url = url.to_string();
@@ -554,13 +739,14 @@ impl Browser {
                     && !t.private
                     && t.id != self.active
                     && now.saturating_sub(t.idle_since) >= limit
+                    && !self.downloading(t.id)
             })
             .map(|t| t.id)
             .collect()
     }
 
     pub fn put_to_sleep(&mut self, id: Id) -> Vec<Effect> {
-        if id == self.active {
+        if id == self.active || self.downloading(id) {
             return Vec::new();
         }
         match self.tab_mut(id) {
@@ -634,11 +820,13 @@ impl Browser {
             .iter()
             .map(|e| format!("[{},{}]", json(e.0), json(e.1)))
             .collect();
+        let downloads: Vec<String> = self.downloads.iter().map(download_json).collect();
+        let downloading = self.downloads.iter().filter(|d| !d.state.finished()).count();
         format!(
             "{{\"tabs\":[{}],\"active\":{},\"url\":{},\"canBack\":{},\"canForward\":{},\
              \"loading\":{},\"private\":{},\"blocked\":{},\"shieldOn\":{},\"adblock\":{},\
              \"bookmarked\":{},\"panel\":{},\"items\":[{}],\"search\":{},\"engines\":[{}],\
-             \"restore\":{},\"sleep\":{},\"rules\":{}}}",
+             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{}}}",
             tabs.join(","),
             self.active,
             json(url),
@@ -657,6 +845,8 @@ impl Browser {
             config.restore,
             config.sleep_minutes,
             shield.engine.rule_count(),
+            downloads.join(","),
+            downloading,
         )
     }
 
@@ -709,6 +899,21 @@ impl Browser {
 
 fn entry_json(e: &Entry) -> String {
     format!("{{\"url\":{},\"title\":{}}}", json(&e.url), json(&e.title))
+}
+
+/// O endereço de origem não vai para a barra: ela só precisa do que mostra.
+fn download_json(d: &Download) -> String {
+    format!(
+        "{{\"id\":{},\"name\":{},\"path\":{},\"received\":{},\"total\":{},\"state\":{},\"private\":{},\"note\":{}}}",
+        d.id,
+        json(&d.name),
+        json(&d.path),
+        d.received,
+        d.total,
+        json(d.state.name()),
+        d.private,
+        json(&d.note)
+    )
 }
 
 #[cfg(test)]
@@ -911,5 +1116,221 @@ mod tests {
         assert!(!b.state_json().contains("<img"));
         b.command("bookmark", 0);
         assert!(!b.new_tab_page(false).contains("<img"));
+    }
+
+    const FILE: &str = "C:\\Users\\ana\\Downloads\\relatório.pdf";
+
+    /// Abre um site e depois um link que vira download.
+    fn with_download() -> Browser {
+        let mut b = started();
+        b.command("go\tsite.com", 1);
+        b.navigating(1, "https://site.com/");
+        b.loaded(1);
+        b.title_changed(1, "Meu site");
+        b.command("go\tsite.com/arquivo.pdf", 2);
+        b.navigating(1, "https://site.com/arquivo.pdf");
+        b.download_started(1, 1, "https://site.com/arquivo.pdf", FILE, 1000);
+        b
+    }
+
+    #[test]
+    fn download_lifecycle() {
+        let mut b = with_download();
+        let d = &b.downloads[0];
+        assert_eq!((d.name.as_str(), d.state, d.total), ("relatório.pdf", DownloadState::Active, 1000));
+        assert!(b.state_json().contains("\"dlActive\":1"));
+
+        assert!(!b.download_progress(1, 400, 1000).is_empty());
+        assert_eq!(b.downloads[0].received, 400);
+        // tamanho desconhecido no começo, informado depois
+        b.download_started(2, 1, "https://site.com/b.bin", "C:\\D\\b.bin", 0);
+        b.download_progress(2, 10, 0);
+        assert_eq!(b.downloads[1].total, 0);
+        b.download_progress(2, 20, 80);
+        assert_eq!(b.downloads[1].total, 80);
+
+        b.download_state(1, DownloadState::Done);
+        let d = &b.downloads[0];
+        assert_eq!((d.state, d.received, d.total), (DownloadState::Done, 1000, 1000));
+        assert!(b.state_json().contains("\"dlActive\":1"), "só o segundo continua ativo");
+
+        // sem tamanho informado, o total passa a ser o que foi recebido
+        b.download_progress(2, 77, 0);
+        b.download_state(2, DownloadState::Done);
+        assert_eq!((b.downloads[1].total, b.downloads[1].received), (80, 80));
+        assert!(b.state_json().contains("\"dlActive\":0"));
+    }
+
+    #[test]
+    fn failures_explain_themselves() {
+        let mut b = with_download();
+        assert!(!b.download_failed(1, "sem espaço no disco").is_empty());
+        assert_eq!((b.downloads[0].state, b.downloads[0].note.as_str()), (DownloadState::Failed, "sem espaço no disco"));
+        assert!(b.state_json().contains("\"note\":\"sem espaço no disco\""));
+        // já terminado: o motivo não é trocado
+        assert!(b.download_failed(1, "outro motivo").is_empty());
+        assert_eq!(b.downloads[0].note, "sem espaço no disco");
+        let mut b = with_download();
+        b.download_state(1, DownloadState::Done);
+        assert!(b.download_failed(1, "tarde demais").is_empty());
+        assert_eq!(b.downloads[0].state, DownloadState::Done);
+        // o motivo vem de fora: nunca quebra o JSON nem a linha
+        let mut b = with_download();
+        b.download_failed(1, "a\"b\n</script>");
+        assert!(!b.state_json().contains("</script>"));
+    }
+
+    #[test]
+    fn follows_the_files_and_ignores_unknown_ones() {
+        let mut b = with_download();
+        assert!(b.download_progress(99, 1, 1).is_empty());
+        assert!(b.download_state(99, DownloadState::Done).is_empty());
+        // o mesmo número não cria um segundo registro
+        assert!(b.download_started(1, 1, "https://x/", "C:\\D\\x", 1).is_empty());
+        assert_eq!(b.downloads.len(), 1);
+        // concluído não volta a andar
+        b.download_state(1, DownloadState::Done);
+        assert!(b.download_state(1, DownloadState::Active).is_empty());
+        assert!(b.download_progress(1, 5, 1000).is_empty());
+        assert_eq!(b.downloads[0].state, DownloadState::Done);
+    }
+
+    #[test]
+    fn link_that_becomes_a_download_keeps_the_page() {
+        let b = with_download();
+        let t = b.tab(1).unwrap();
+        assert_eq!((t.url.as_str(), t.title.as_str(), t.loading), ("https://site.com/", "Meu site", false));
+        // nem a barra nem a sessão salva ficam com o endereço do arquivo
+        assert!(b.tabs.iter().all(|t| !t.url.contains("arquivo.pdf")));
+        assert!(!b.state_json().contains("\"url\":\"https://site.com/arquivo.pdf\""));
+
+        // numa aba nova, volta a ser "Nova aba"
+        let mut b = started();
+        b.command("go\tsite.com/arquivo.pdf", 1);
+        b.navigating(1, "https://site.com/arquivo.pdf");
+        b.download_started(1, 1, "https://site.com/arquivo.pdf", FILE, 5);
+        let t = b.tab(1).unwrap();
+        assert_eq!((t.url.as_str(), t.title.as_str(), t.loading), ("", "Nova aba", false));
+
+        // uma página que não estava carregando não é mexida
+        let mut b = started();
+        b.command("go\ta.com", 1);
+        b.navigating(1, "https://a.com/");
+        b.loaded(1);
+        b.download_started(1, 1, "https://cdn.a.com/x.zip", "C:\\D\\x.zip", 5);
+        assert_eq!(b.tab(1).unwrap().url, "https://a.com/");
+    }
+
+    #[test]
+    fn download_buttons_only_work_in_the_right_state() {
+        let mut b = with_download();
+        // ainda baixando: não abre, não mostra, não remove
+        for c in ["download-open", "download-show", "download-remove", "download-resume"] {
+            assert!(b.command(&format!("{c}\t1"), 5).is_empty(), "{c}");
+        }
+        assert_eq!(b.command("download-pause\t1", 5)[0], Effect::PauseDownload(1));
+        assert_eq!(b.downloads[0].state, DownloadState::Paused);
+        assert!(b.command("download-pause\t1", 5).is_empty(), "já está pausado");
+        // pausado, não recebe progresso (um aviso atrasado não pode "desfazer" a pausa)
+        assert!(b.download_progress(1, 900, 1000).is_empty());
+        assert_eq!(b.command("download-resume\t1", 5)[0], Effect::ResumeDownload(1));
+        assert_eq!(b.command("download-cancel\t1", 5)[0], Effect::CancelDownload(1));
+        assert_eq!(b.downloads[0].state, DownloadState::Cancelled);
+        // o aviso "interrompido" que o WebView2 manda depois do cancelamento não muda nada
+        assert!(b.download_state(1, DownloadState::Failed).is_empty());
+        assert_eq!(b.downloads[0].state, DownloadState::Cancelled);
+        assert!(b.command("download-open\t1", 5).is_empty(), "cancelado não abre");
+        assert!(b.command("download-cancel\t1", 5).is_empty());
+        assert!(!b.command("download-remove\t1", 5).is_empty());
+        assert!(b.downloads.is_empty());
+    }
+
+    #[test]
+    fn open_and_show_use_the_recorded_path_only() {
+        let mut b = with_download();
+        b.download_state(1, DownloadState::Done);
+        assert_eq!(b.command("download-open\t1", 5), vec![Effect::OpenFile(FILE.into())]);
+        assert_eq!(b.command("download-show\t1", 5), vec![Effect::ShowFile(FILE.into())]);
+        // um "caminho" mandado pela barra no lugar do número não faz nada
+        assert!(b.command("download-open\tC:\\Windows\\system32\\cmd.exe", 5).is_empty());
+        assert!(b.command("download-open\t", 5).is_empty());
+        assert!(b.command("download-open\t-1", 5).is_empty());
+        assert!(b.command("download-open\t7", 5).is_empty());
+    }
+
+    #[test]
+    fn clearing_the_list_keeps_what_is_still_downloading() {
+        let mut b = with_download();
+        b.download_started(2, 1, "https://x/b", "C:\\D\\b", 1);
+        b.download_started(3, 1, "https://x/c", "C:\\D\\c", 1);
+        b.download_state(1, DownloadState::Done);
+        b.download_state(3, DownloadState::Failed);
+        b.command("download-clear", 6);
+        let left: Vec<u32> = b.downloads.iter().map(|d| d.id).collect();
+        assert_eq!(left, vec![2]);
+    }
+
+    #[test]
+    fn tabs_with_downloads_never_sleep_and_closing_interrupts_them() {
+        let mut b = with_download();
+        b.command("new", 10);
+        b.tabs.iter_mut().for_each(|t| t.idle_since = 0);
+        let limit = b.store.config.sleep_minutes * 60 + 1;
+        assert!(b.sleep_candidates(limit).is_empty(), "aba 1 está baixando");
+        assert!(b.put_to_sleep(1).is_empty());
+        b.download_state(1, DownloadState::Done);
+        assert_eq!(b.sleep_candidates(limit), vec![1]);
+
+        // fechar a aba que baixa interrompe o download
+        let mut b = with_download();
+        b.command("new", 10);
+        b.command("close\t1", 11);
+        assert_eq!(b.downloads[0].state, DownloadState::Failed);
+    }
+
+    #[test]
+    fn private_downloads_are_marked_and_names_are_escaped() {
+        let mut b = started();
+        b.command("private", 1);
+        let tab = b.active;
+        b.download_started(1, tab, "https://x/", "C:\\D\\<img src=x onerror=alert(1)>.zip", 9);
+        assert!(b.downloads[0].private);
+        let json = b.state_json();
+        assert!(json.contains("\"private\":true"));
+        assert!(!json.contains("<img"), "o nome do arquivo vem da internet");
+        // sem nome, mostra algo legível
+        b.download_started(2, tab, "https://x/", "C:\\D\\", 9);
+        assert_eq!(b.downloads[1].name, "arquivo");
+        // o endereço de origem não é enviado para a barra
+        assert!(!json.contains("https://x/"));
+    }
+
+    #[test]
+    fn downloads_panel_opens_like_the_others() {
+        let mut b = started();
+        b.command("panel\tdownloads", 1);
+        assert_eq!(b.panel, Panel::Downloads);
+        assert!(b.state_json().contains("\"panel\":\"downloads\""));
+        let (bar, page) = b.layout(1000, 700, 1.0);
+        assert!(bar.is_some() && page.is_none());
+        b.command("panel\tdownloads", 2);
+        assert_eq!(b.panel, Panel::Closed);
+    }
+
+    #[test]
+    fn the_list_stays_short() {
+        let mut b = started();
+        for i in 1..=120 {
+            b.download_started(i, 1, "https://x/", &format!("C:\\D\\{i}"), 1);
+            b.download_state(i, DownloadState::Done);
+        }
+        assert_eq!(b.downloads.len(), 100);
+        assert_eq!(b.downloads[0].id, 21, "saem os mais antigos");
+        // download em andamento nunca sai para dar lugar a outro
+        let mut b = started();
+        for i in 1..=105 {
+            b.download_started(i, 1, "https://x/", &format!("C:\\D\\{i}"), 1);
+        }
+        assert_eq!(b.downloads.len(), 105);
     }
 }

@@ -28,6 +28,7 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
             (false, _) if letter('L') => "focus-address",
             (false, _) if letter('D') => "bookmark",
             (false, _) if letter('H') => "panel\thistory",
+            (false, _) if letter('J') => "panel\tdownloads",
             (true, _) if letter('O') => "panel\tbookmarks",
             (false, TAB) => "next",
             (true, TAB) => "prev",
@@ -62,6 +63,8 @@ mod tests {
         assert_eq!(command(0x09, true, true, false), Some("prev"));
         assert_eq!(command(0x33, true, false, false), Some("nth\t3"));
         assert_eq!(command(0x25, false, false, true), Some("back"));
+        assert_eq!(command('J' as u32, true, false, false), Some("panel\tdownloads"));
+        assert_eq!(command('J' as u32, false, false, false), None);
         // AltGr
         assert_eq!(command('W' as u32, true, false, true), None);
         // Digitar texto e atalhos da própria página não são interceptados
