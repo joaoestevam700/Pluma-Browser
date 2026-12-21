@@ -6,7 +6,13 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
     const HOME: u32 = 0x24;
     const LEFT: u32 = 0x25;
     const RIGHT: u32 = 0x27;
+    const F3: u32 = 0x72;
     const F4: u32 = 0x73;
+    const NUMPAD_0: u32 = 0x60;
+    const NUMPAD_ADD: u32 = 0x6B;
+    const NUMPAD_SUBTRACT: u32 = 0x6D;
+    const OEM_PLUS: u32 = 0xBB;
+    const OEM_MINUS: u32 = 0xBD;
     const F6: u32 = 0x75;
     const F11: u32 = 0x7A;
     const NTH: [&str; 9] = [
@@ -29,7 +35,13 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
             (false, _) if letter('D') => "bookmark",
             (false, _) if letter('H') => "panel\thistory",
             (false, _) if letter('J') => "panel\tdownloads",
+            (false, _) if letter('F') => "find",
+            // "+" é Ctrl+= em muitos teclados, por isso Shift não importa aqui
+            (_, OEM_PLUS | NUMPAD_ADD) => "zoom\tin",
+            (_, OEM_MINUS | NUMPAD_SUBTRACT) => "zoom\tout",
+            (false, 0x30 | NUMPAD_0) => "zoom\treset",
             (true, _) if letter('O') => "panel\tbookmarks",
+            (true, _) if letter('S') => "split",
             (false, TAB) => "next",
             (true, TAB) => "prev",
             (false, 0x31..=0x39) => NTH[(key - 0x31) as usize],
@@ -46,6 +58,8 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
         };
     }
     match key {
+        F3 if shift => Some("find-prev"),
+        F3 => Some("find-next"),
         F6 => Some("focus-address"),
         F11 => Some("fullscreen"),
         _ => None,
@@ -70,6 +84,27 @@ mod tests {
         // Digitar texto e atalhos da própria página não são interceptados
         assert_eq!(command('T' as u32, false, false, false), None);
         assert_eq!(command('C' as u32, true, false, false), None);
-        assert_eq!(command('F' as u32, true, false, false), None);
+        assert_eq!(command('F' as u32, true, false, false), Some("find"));
+        assert_eq!(command('F' as u32, true, true, false), None);
+        assert_eq!(command('F' as u32, false, false, false), None);
+        assert_eq!(command(0x72, false, false, false), Some("find-next"));
+        assert_eq!(command(0x72, false, true, false), Some("find-prev"));
+        // zoom: + e - (linha de cima e teclado numérico), 0 volta ao normal
+        assert_eq!(command(0xBB, true, false, false), Some("zoom\tin"));
+        assert_eq!(command(0xBB, true, true, false), Some("zoom\tin"));
+        assert_eq!(command(0x6B, true, false, false), Some("zoom\tin"));
+        assert_eq!(command(0xBD, true, false, false), Some("zoom\tout"));
+        assert_eq!(command(0x6D, true, false, false), Some("zoom\tout"));
+        assert_eq!(command(0x30, true, false, false), Some("zoom\treset"));
+        assert_eq!(command(0x60, true, false, false), Some("zoom\treset"));
+        // sem Ctrl, as mesmas teclas são digitação normal
+        assert_eq!(command(0xBB, false, false, false), None);
+        assert_eq!(command(0x30, false, false, false), None);
+        // tela dividida
+        assert_eq!(command('S' as u32, true, true, false), Some("split"));
+        assert_eq!(command('S' as u32, true, false, false), None, "Ctrl+S continua com a página");
+        assert_eq!(command('S' as u32, true, true, true), None);
+        // AltGr + - (teclados ABNT2) não é atalho
+        assert_eq!(command(0xBD, true, false, true), None);
     }
 }

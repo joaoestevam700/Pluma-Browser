@@ -47,11 +47,38 @@ fn effect_json(browser: &Browser, effect: &Effect) -> String {
                 json(&script.unwrap_or_default())
             )
         }
+        Effect::RefreshScriptlets => {
+            let script = browser.shield.borrow().scriptlet_script();
+            format!(
+                "{{\"t\":\"refresh-scriptlets\",\"script\":{}}}",
+                json(&script.unwrap_or_default())
+            )
+        }
         Effect::OpenFile(path) => format!("{{\"t\":\"open-file\",\"path\":{}}}", json(path)),
         Effect::ShowFile(path) => format!("{{\"t\":\"show-file\",\"path\":{}}}", json(path)),
         Effect::CancelDownload(id) => simple("cancel-download", *id),
         Effect::PauseDownload(id) => simple("pause-download", *id),
         Effect::ResumeDownload(id) => simple("resume-download", *id),
+        Effect::FindStart {
+            id,
+            text,
+            case_sensitive,
+        } => format!(
+            "{{\"t\":\"find-start\",\"id\":{id},\"text\":{},\"case\":{case_sensitive}}}",
+            json(text)
+        ),
+        Effect::FindStep { id, forward } => {
+            format!("{{\"t\":\"find-step\",\"id\":{id},\"forward\":{forward}}}")
+        }
+        Effect::FindStop(id) => simple("find-stop", *id),
+        Effect::ImportBookmarks(kind) => {
+            format!("{{\"t\":\"import-bookmarks\",\"kind\":{}}}", json(kind))
+        }
+        Effect::FocusFind => "{\"t\":\"focus-find\"}".into(),
+        Effect::UpdateLists => "{\"t\":\"update-lists\"}".into(),
+        Effect::SetZoom { id, percent } => {
+            format!("{{\"t\":\"set-zoom\",\"id\":{id},\"percent\":{percent}}}")
+        }
         Effect::UiScript(script) => format!("{{\"t\":\"ui\",\"script\":{}}}", json(script)),
         Effect::FocusAddress => "{\"t\":\"focus-address\"}".into(),
         Effect::Layout => "{\"t\":\"layout\"}".into(),
@@ -165,7 +192,41 @@ fn main() {
                     }
                 }
             }
+            // find-result <aba> <posição> <total>   zoom <aba> <porcentagem>
+            "find-result" => browser.find_result(
+                part(1).parse().unwrap_or(0),
+                part(2).parse().unwrap_or(-1),
+                part(3).parse().unwrap_or(-1),
+            ),
+            "zoom" => browser.zoom_changed(part(1).parse().unwrap_or(0), part(2).parse().unwrap_or(100)),
+            // import-files <tipo> <arquivo>   (um único arquivo; vazio = nenhum encontrado)
+            "import-files" => {
+                let files: Vec<String> = if part(2).is_empty() { Vec::new() } else { vec![parts[2..].join("\t")] };
+                browser.import_files(part(1), &files)
+            }
+            // lists-done <baixadas> <falhas> <regras> <manual 1/0>
+            "lists-done" => {
+                let all: Vec<&str> = line.split('\t').collect();
+                let number = |i: usize| all.get(i).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                browser.lists_done(number(1), number(2), number(3), number(4) == 1)
+            }
+            "dl-declined" => browser.download_declined(part(1).parse().unwrap_or(0)),
             "window" => browser.new_window(id, part(1), now),
+            // add-list <texto>   (as quebras de linha vêm escritas como \n) acrescenta regras
+            // scriptlets         responde o script dos remendos (vazio = nenhum)
+            "add-list" => {
+                let text = part(1).replace("\\n", "\n");
+                browser.shield.borrow_mut().engine.add_list(&text, false);
+                let _ = writeln!(out, "{{\"ok\":true}}");
+                let _ = out.flush();
+                continue;
+            }
+            "scriptlets" => {
+                let script = browser.shield.borrow().scriptlet_script();
+                let _ = writeln!(out, "{{\"script\":{}}}", json(&script.unwrap_or_default()));
+                let _ = out.flush();
+                continue;
+            }
             "block" => {
                 let blocked = browser
                     .shield

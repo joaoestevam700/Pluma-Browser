@@ -66,3 +66,12 @@
 ##.ad-slot
 ##.advertisement
 ##.publicidade
+! --- Anúncios de vídeo do YouTube ("remendos" de JavaScript, ver core/src/scriptlets.js) ---
+! O YouTube muda isso com frequência: as listas do uBlock Origin baixadas na compilação
+! trazem as versões mais novas destas mesmas regras.
+youtube.com,youtubekids.com,youtube-nocookie.com##+js(set, ytInitialPlayerResponse.playerAds, undefined)
+youtube.com,youtubekids.com,youtube-nocookie.com##+js(set, ytInitialPlayerResponse.adPlacements, undefined)
+youtube.com,youtubekids.com,youtube-nocookie.com##+js(set, ytInitialPlayerResponse.adSlots, undefined)
+youtube.com,youtubekids.com,youtube-nocookie.com##+js(json-prune, playerResponse.adPlacements playerResponse.playerAds playerResponse.adSlots adPlacements playerAds adSlots)
+youtube.com,youtubekids.com,youtube-nocookie.com##+js(json-prune-fetch-response, playerResponse.adPlacements playerResponse.playerAds playerResponse.adSlots adPlacements playerAds adSlots, , propsToMatch, url:/youtubei/v1/player)
+youtube.com,youtubekids.com,youtube-nocookie.com##+js(json-prune-xhr-response, playerResponse.adPlacements playerResponse.playerAds playerResponse.adSlots adPlacements playerAds adSlots, , propsToMatch, url:/youtubei/v1/player)

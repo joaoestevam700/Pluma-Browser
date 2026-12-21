@@ -23,7 +23,7 @@ const ask = (...parts) => new Promise(resolve => {
 });
 
 const WIDTH = 1180, BAR = 84, PAGE = 596;
-let browser, ui, state, visible;
+let browser, ui, state, visible, focusFind = false;
 const tabs = new Map();
 const log = { allowed: [], blocked: [], actions: [] };
 const errors = [];
@@ -121,10 +121,15 @@ async function run(effect) {
     case 'cosmetic': if (effect.script && tab) await tab.page.evaluate(effect.script).catch(() => {}); return;
     // a parte do Windows é que abre arquivos e controla o download; aqui só se anota o pedido
     case 'open-file': case 'show-file': case 'cancel-download': case 'pause-download': case 'resume-download':
+    case 'find-start': case 'find-step': case 'find-stop': case 'set-zoom': case 'import-bookmarks': case 'refresh-scriptlets': case 'update-lists':
       log.actions.push(effect); return;
+    // o campo de busca só existe depois do redesenho da barra (a parte do Windows faz igual)
+    case 'focus-find': focusFind = true; return;
     case 'ui': return ui.evaluate(effect.script);
     case 'focus-address': return ui.evaluate(() => window.Pluma.focusAddress());
-    case 'layout': return ui.setViewportSize({ width: WIDTH, height: state.panel ? BAR + PAGE : BAR });
+    // sem painel a barra ocupa só o topo; com painel (ou com as abas na vertical) ela cobre a janela toda
+    case 'layout': return ui.setViewportSize({ width: WIDTH, height: state.panel || state.vertical ? BAR + PAGE
+      : BAR + (state.find.open ? 40 : 0) + (state.context.kind ? 40 : 0) });
   }
 }
 
@@ -132,6 +137,10 @@ async function apply(reply) {
   state = reply.state;
   for (const effect of reply.effects) await run(effect);
   await ui.evaluate(s => window.Pluma?.render(s), state);
+  if (focusFind) {
+    focusFind = false;
+    await ui.evaluate(() => window.Pluma.focusFind());
+  }
 }
 
 async function until(what, check) {
@@ -149,7 +158,7 @@ async function screenshot(name) {
   if (!shots) return;
   await new Promise(r => setTimeout(r, 200));
   const top = path.join(shots, name + '-barra.png');
-  if (state.panel) return ui.screenshot({ path: path.join(shots, name + '.png') });
+  if (state.panel || state.vertical) return ui.screenshot({ path: path.join(shots, name + '.png') });
   await ui.screenshot({ path: top });
   const bottom = path.join(shots, name + '-pagina.png');
   await page().screenshot({ path: bottom });
@@ -238,9 +247,31 @@ const step = text => console.log('ok -', text);
   await ui.click('#adblock');
   await ui.selectOption('#engine', 'google');
   await until('buscador', () => state.search === 'google');
+  assert.equal(state.askDownload, false);
+  await ui.click('#ask-download');
+  await until('perguntar onde salvar ligado', () => state.askDownload === true);
+  await ui.click('#ask-download');
+  await until('perguntar onde salvar desligado', () => state.askDownload === false);
+  // listas de bloqueio: chave de atualização automática e botão "Atualizar agora"
+  assert.equal(state.autoLists, true);
+  await ui.click('#auto-lists');
+  await until('atualização automática desligada', () => state.autoLists === false);
+  await ui.click('#auto-lists');
+  await until('atualização automática ligada', () => state.autoLists === true);
+  const listCalls = log.actions.filter(a => a.t === 'update-lists').length;
+  await ui.click('#update-lists');
+  await until('botão de atualizar em andamento', () => ui.locator('#update-lists').isDisabled());
+  assert.equal(log.actions.filter(a => a.t === 'update-lists').length, listCalls + 1, 'pede ao Windows para baixar');
+  assert.match(await ui.textContent('#update-lists'), /Baixando/);
+  await send('lists-done', 2, 1, 98765, 1);
+  await until('resultado das listas', () => ui.locator('.setting small', { hasText: '2 listas atualizadas. 98.765 regras ativas.' }).count().then(n => n === 1));
+  assert.equal(await ui.locator('#update-lists').isDisabled(), false);
+  await ui.click('#update-lists');
+  await send('lists-done', 0, 2, 98765, 1);
+  await until('falha ao baixar', () => ui.locator('.setting small', { hasText: 'Não consegui baixar as listas agora' }).count().then(n => n === 1));
   await ui.keyboard.press('Escape');
   await until('painel fechado', () => state.panel === '');
-  step('configurações e tecla Esc');
+  step('configurações, listas de bloqueio e tecla Esc');
 
   // ----- downloads: a parte do Windows avisa o núcleo, aqui o teste faz esse papel -----
   const FILE = 'C:\\Users\\ana\\Downloads\\relatório.pdf';
@@ -319,6 +350,243 @@ const step = text => console.log('ok -', text);
 
   await ui.keyboard.press('Escape');
   await until('painel fechado', () => state.panel === '');
+
+  // ----- importar favoritos: a parte do Windows lê os arquivos; aqui o teste faz esse papel -----
+  await ui.click('#bookmarks');
+  await until('painel de favoritos', () => ui.locator('#import-chrome').count().then(n => n === 1));
+  const before = await ui.locator('.row').count();
+  await ui.click('#import-chrome');
+  assert.deepEqual(log.actions.at(-1), { t: 'import-bookmarks', kind: 'chrome' });
+  const chromeFile = JSON.stringify({ roots: { bookmark_bar: { children: [
+    { type: 'url', name: HOSTILE, url: 'https://importado.exemplo.com/' },
+    { type: 'folder', children: [{ type: 'url', name: 'Dentro da pasta', url: 'https://pasta.exemplo.com/' }] },
+    { type: 'url', name: 'Perigo', url: 'javascript:alert(1)' }] } } });
+  await send('import-files', 'chrome', chromeFile);
+  await until('aviso de importação', async () => (await ui.textContent('.notice')) === '2 favoritos importados do Chrome.');
+  await until('favoritos novos na lista', () => ui.locator('.row').count().then(n => n === before + 2));
+  assert.equal(await ui.locator('.row img').count(), 0);
+  assert.ok((await ui.locator('.row .title').allTextContents()).includes(HOSTILE));
+  await send('import-files', 'edge');
+  await until('aviso de navegador ausente', async () => (await ui.textContent('.notice')) === 'Não encontrei favoritos do Edge neste computador.');
+  await ui.click('#import-html');
+  assert.deepEqual(log.actions.at(-1), { t: 'import-bookmarks', kind: 'html' });
+  await ui.click('button:has-text("Fechar")');
+  await until('painel fechado', () => state.panel === '');
+  assert.equal(state.notice, '');
+  step('importar favoritos: lê, mistura sem repetir, avisa e trata nomes hostis como texto');
+
+  // ----- busca na página (o atalho Ctrl+F chega como o comando "find") -----
+  await go('noticias.exemplo.com');
+  await until('página aberta', async () => (await ui.textContent('.tab.active .name')) === 'Jornal Exemplo');
+  await send('cmd', 'find');
+  await until('barra de busca', async () => (await ui.locator('#find').isVisible()) && ui.viewportSize().height === BAR + 40);
+  await until('foco no campo de busca', async () => (await ui.evaluate(() => document.activeElement.id)) === 'find-text');
+  await ui.fill('#find-text', 'Anúncio');
+  await until('busca pedida', () => log.actions.some(a => a.t === 'find-start' && a.text === 'Anúncio' && a.case === false));
+  assert.equal(await ui.textContent('#find-count'), '');
+  await send('find-result', visible, 1, 3);
+  await until('contador 1 de 3', async () => (await ui.textContent('#find-count')) === '1 de 3');
+  await ui.press('#find-text', 'Enter');
+  assert.deepEqual(log.actions.at(-1), { t: 'find-step', id: visible, forward: true });
+  await ui.press('#find-text', 'Shift+Enter');
+  assert.deepEqual(log.actions.at(-1), { t: 'find-step', id: visible, forward: false });
+  await ui.click('#find-next');
+  assert.deepEqual(log.actions.at(-1), { t: 'find-step', id: visible, forward: true });
+  await ui.click('#find-case');
+  await until('diferenciar maiúsculas', async () => state.find.case === true && (await ui.getAttribute('#find-case', 'aria-pressed')) === 'true');
+  assert.deepEqual(log.actions.at(-1), { t: 'find-start', id: visible, text: 'Anúncio', case: true });
+  await send('find-result', visible, -1, 0);
+  assert.equal(await ui.textContent('#find-count'), '');
+  await until('sem resultados', async () => (await ui.textContent('#find-count')) === 'Sem resultados');
+  step('busca na página: abre, procura, avança, volta, diferencia maiúsculas e avisa quando não acha');
+
+  // texto digitado na busca é só texto
+  await ui.fill('#find-text', HOSTILE);
+  await until('texto hostil enviado', () => state.find.text === HOSTILE);
+  assert.equal(await ui.locator('img').count(), 0);
+  await ui.press('#find-text', 'Escape');
+  await until('busca fechada', () => state.find.open === false);
+  await until('barra de busca some', async () => !(await ui.locator('#find').isVisible()) && ui.viewportSize().height === BAR);
+  assert.equal(log.actions.at(-1).t, 'find-stop');
+  step('Esc fecha a busca, tira os destaques e devolve a altura à página');
+
+  // trocar de aba fecha a busca; abrir de novo lembra o texto
+  const newsTab = visible;
+  await send('cmd', 'find');
+  await until('busca reaberta', () => ui.locator('#find').isVisible());
+  assert.equal(await ui.inputValue('#find-text'), HOSTILE);
+  await ui.click('#new');
+  await until('busca fechou ao trocar de aba', () => state.find.open === false);
+  // a página da aba nova é criada aos poucos: espera ela aparecer antes de voltar
+  await until('aba nova pronta', () => visible === state.active && state.active !== newsTab);
+  await send('cmd', 'select', newsTab);
+  await until('aba de volta', () => state.active === newsTab && visible === newsTab);
+  step('trocar de aba fecha a busca');
+
+  // ----- zoom por site -----
+  await until('página', async () => (await ui.textContent('.tab.active .name')) === 'Jornal Exemplo');
+  assert.equal(await ui.locator('#zoom').isVisible(), false);
+  await send('cmd', 'zoom', 'in');
+  assert.deepEqual(log.actions.at(-1), { t: 'set-zoom', id: visible, percent: 110 });
+  await until('indicador de zoom', async () => (await ui.textContent('#zoom')) === '110%');
+  await ui.click('#zoom');
+  assert.deepEqual(log.actions.at(-1), { t: 'set-zoom', id: visible, percent: 100 });
+  await until('indicador some', async () => (await ui.locator('#zoom').isVisible()) === false);
+  step('zoom: aparece o indicador e clicar volta a 100%');
+
+
+  // ----- grupos de abas, tela dividida e abas na vertical -----
+  // (o botão direito numa aba chega como o comando "tab-menu"; a faixa de opções fica sob a barra)
+  const GROUP_NAME = '<img src=x onerror=ipc.postMessage(1)>';
+  const groupTabs = () => ui.locator('.tab');
+  while (state.tabs.length > 1) await send('cmd', 'close', state.tabs.at(-1).id);
+  await until('uma aba só', () => groupTabs().count().then(n => n === 1));
+  await send('cmd', 'new');
+  await send('cmd', 'new');
+  await until('três abas', () => groupTabs().count().then(n => n === 3));
+  await until('abas prontas', () => visible === state.active);
+  const [t1, t2, t3] = state.tabs.map(t => t.id);
+  assert.deepEqual(state.groups, []);
+  assert.equal(await ui.locator('.chip').count(), 0);
+
+  // botão direito na primeira aba: abre a faixa de opções e a barra cresce 40 px
+  await groupTabs().nth(0).click({ button: 'right' });
+  await until('faixa da aba', async () => (await ui.locator('#ctx').isVisible()) && state.context.kind === 'tab' && ui.viewportSize().height === BAR + 40);
+  await ui.getByRole('button', { name: 'Novo grupo', exact: true }).click();
+  await until('grupo criado', () => state.groups.length === 1 && state.context.kind === 'group');
+  await until('chip do grupo', () => ui.locator('.chip').count().then(n => n === 1));
+  await until('cursor no nome do grupo', async () => (await ui.evaluate(() => document.activeElement.id)) === 'group-name');
+  assert.equal(await ui.locator('.tab.grouped').count(), 1);
+  assert.equal(await ui.locator('.chip .gname').textContent(), 'Grupo 1');
+
+  // renomear com texto hostil: vira só texto
+  await ui.fill('#group-name', GROUP_NAME);
+  await ui.press('#group-name', 'Enter');
+  await until('grupo renomeado', () => state.groups[0].name === GROUP_NAME);
+  await until('nome no chip', async () => (await ui.locator('.chip .gname').textContent()) === GROUP_NAME);
+  assert.equal(await ui.locator('img').count(), 0);
+  assert.equal(await groupTabs().count(), 3);
+  // trocar a cor
+  await ui.click('.dot[title="azul"]');
+  await until('cor azul', () => state.groups[0].color === 'azul');
+  await until('chip azul', () => ui.locator('.chip.g-azul').count().then(n => n === 1));
+  await screenshot('7-grupo');
+  step('grupo de abas: cria pelo botão direito, nome hostil vira texto, troca a cor');
+
+  // Esc fecha a faixa e devolve a altura à página
+  await ui.keyboard.press('Escape');
+  await until('faixa fechada', async () => state.context.kind === '' && !(await ui.locator('#ctx').isVisible()) && ui.viewportSize().height === BAR);
+
+  // outra aba entra no grupo pelo botão do nome do grupo
+  await groupTabs().nth(2).click({ button: 'right' });
+  await until('faixa da terceira aba', () => state.context.kind === 'tab' && state.context.id === t3);
+  await ui.locator('#ctx .btn', { hasText: GROUP_NAME }).click();
+  await until('aba entrou no grupo', () => state.tabs.find(t => t.id === t3).group === state.groups[0].id);
+  assert.deepEqual(state.tabs.map(t => t.id), [t1, t3, t2], 'o grupo fica junto');
+  await until('duas abas marcadas', () => ui.locator('.tab.grouped').count().then(n => n === 2));
+  await until('faixa fechou ao agrupar', async () => !(await ui.locator('#ctx').isVisible()));
+
+  // clicar no chip recolhe: as abas do grupo somem e o número aparece
+  await ui.click('.chip');
+  await until('grupo recolhido', async () => state.groups[0].collapsed && (await groupTabs().count()) === 1);
+  assert.equal(await ui.textContent('.chip .gcount'), '(2)');
+  assert.equal(await ui.getAttribute('.chip', 'aria-expanded'), 'false');
+  assert.equal(state.active, t2, 'a aba ativa sai do grupo recolhido');
+  await ui.click('.chip');
+  await until('grupo aberto', async () => !state.groups[0].collapsed && (await groupTabs().count()) === 3);
+  step('grupo de abas: outra aba entra, as abas ficam juntas e o chip recolhe e abre');
+
+  // botão direito no chip abre as opções do grupo; "Tirar do grupo" na aba
+  await ui.click('.chip', { button: 'right' });
+  await until('faixa do grupo', async () => state.context.kind === 'group' && (await ui.locator('#group-name').inputValue()) === GROUP_NAME);
+  await ui.getByRole('button', { name: 'Desagrupar', exact: true }).click();
+  await until('grupo desfeito', async () => state.groups.length === 0 && (await ui.locator('.chip').count()) === 0);
+  assert.equal(await groupTabs().count(), 3);
+  assert.equal(await ui.locator('.tab.grouped').count(), 0);
+  step('desagrupar devolve as abas soltas');
+
+  // tela dividida: botão da barra
+  await send('cmd', 'select', t1);
+  await until('primeira aba ativa', () => state.active === t1 && visible === t1);
+  assert.equal(await ui.getAttribute('#split', 'aria-pressed'), 'false');
+  await ui.click('#split');
+  await until('tela dividida', async () => state.split.length === 2 && (await ui.getAttribute('#split', 'aria-pressed')) === 'true');
+  assert.ok(state.split.includes(t1));
+  assert.equal(await ui.locator('.tab.paired').count(), 2);
+  assert.equal(await ui.locator('#split.on').count(), 1);
+  await ui.click('#split');
+  await until('tela dividida desfeita', async () => state.split.length === 0 && (await ui.locator('.tab.paired').count()) === 0);
+  // escolher a aba do lado pelo botão direito
+  await groupTabs().nth(2).click({ button: 'right' });
+  await until('faixa da aba do lado', () => state.context.kind === 'tab' && state.context.id === t2);
+  await ui.getByRole('button', { name: 'Tela dividida com a aba ativa', exact: true }).click();
+  await until('dividida com a escolhida', () => state.split.length === 2 && state.split.includes(t1) && state.split.includes(t2));
+  // com a divisão ligada, a faixa oferece desfazer
+  await groupTabs().nth(1).click({ button: 'right' });
+  await until('faixa com desfazer', () => state.context.kind === 'tab');
+  await until('botão de desfazer', () => ui.getByRole('button', { name: 'Desfazer tela dividida', exact: true }).count().then(n => n === 1));
+  await ui.getByRole('button', { name: 'Desfazer tela dividida', exact: true }).click();
+  await until('divisão desfeita', () => state.split.length === 0);
+  await ui.keyboard.press('Escape');
+  await until('faixa fechada', () => state.context.kind === '');
+  step('tela dividida: botão da barra, escolher a aba do lado e desfazer');
+
+  // o atalho Ctrl+Shift+S chega como o comando "split"; fechar uma metade termina a divisão
+  await send('cmd', 'split');
+  await until('dividida pelo atalho', () => state.split.length === 2);
+  const other = state.split.find(id => id !== state.active);
+  await send('cmd', 'close', other);
+  await until('metade fechada', () => state.split.length === 0);
+  await until('abas restantes', () => groupTabs().count().then(n => n === 2));
+  step('fechar uma das metades desfaz a tela dividida');
+
+  // abas na vertical: ligar nas configurações
+  await ui.click('#settings');
+  await until('configurações para abas', () => ui.locator('#vertical').count().then(n => n === 1));
+  assert.equal(await ui.locator('#vertical').isChecked(), false);
+  await ui.click('#vertical');
+  await until('abas na vertical', async () => state.vertical === true && (await ui.evaluate(() => document.body.classList.contains('vertical'))));
+  await until('barra cobre a janela', () => ui.viewportSize().height === BAR + PAGE);
+  await screenshot('8-vertical');
+  await ui.keyboard.press('Escape');
+  await until('painel fechado', () => state.panel === '');
+  // a coluna fica à esquerda (220 px) e as abas uma sob a outra; a barra de endereço fica à direita
+  const box = async selector => ui.locator(selector).first().boundingBox();
+  const strip = await box('#strip'), header = await box('header'), first = await box('.tab'), second = await ui.locator('.tab').nth(1).boundingBox();
+  assert.equal(Math.round(strip.x), 0);
+  assert.equal(Math.round(strip.width), 220);
+  assert.equal(Math.round(header.x), 220);
+  assert.equal(Math.round(header.y), 0);
+  assert.equal(Math.round(first.x), Math.round(second.x));
+  assert.ok(second.y > first.y + first.height - 1, 'abas empilhadas');
+  assert.equal(Math.round(header.height), 46, 'barra de 46 px: é o que o núcleo reserva para a página');
+  assert.match(await ui.textContent('#new'), /\+/);
+  step('abas na vertical: coluna de 220 px à esquerda, abas empilhadas e barra de 46 px');
+
+  // dentro da coluna: grupo e faixa de opções funcionam igual (a página começa 40 px mais abaixo)
+  await groupTabs().nth(0).click({ button: 'right' });
+  await until('faixa na vertical', async () => state.context.kind === 'tab' && (await ui.locator('#ctx').isVisible()));
+  assert.equal(Math.round((await box('header')).height), 46 + 40);
+  await ui.getByRole('button', { name: 'Novo grupo', exact: true }).click();
+  await until('grupo na vertical', async () => state.groups.length === 1 && (await ui.locator('.chip').count()) === 1);
+  const chip = await box('.chip'), grouped = await box('.tab.grouped');
+  assert.ok(chip.y < grouped.y, 'o chip fica acima das abas do grupo');
+  await ui.keyboard.press('Escape');
+  await until('faixa fechada na vertical', () => state.context.kind === '');
+  await send('cmd', 'group-ungroup', state.groups[0].id);
+  await until('sem grupo', () => state.groups.length === 0);
+
+  // desligar volta ao jeito de antes
+  await ui.click('#settings');
+  await until('configurações de novo', () => ui.locator('#vertical').count().then(n => n === 1));
+  assert.equal(await ui.locator('#vertical').isChecked(), true);
+  await ui.click('#vertical');
+  await until('abas em cima', async () => state.vertical === false && !(await ui.evaluate(() => document.body.classList.contains('vertical'))));
+  await ui.keyboard.press('Escape');
+  await until('painel fechado', () => state.panel === '');
+  await until('barra volta ao topo', () => ui.viewportSize().height === BAR);
+  assert.equal(Math.round((await box('#strip')).height), 38);
+  step('abas na vertical: grupos e faixa funcionam e dá para voltar às abas em cima');
 
   assert.deepEqual(errors, []);
   console.log(`\nTUDO CERTO. Pedidos bloqueados: ${log.blocked.length}; liberados: ${log.allowed.length}.`);

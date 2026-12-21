@@ -1,10 +1,11 @@
 //! Configurações, favoritos, histórico e sessão, em arquivos de texto simples.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use crate::downloads::{parse_saved, serialize_saved, Saved};
 use crate::text::one_line;
 
 const HISTORY_LIMIT: usize = 3000;
@@ -24,6 +25,12 @@ pub struct Config {
     pub restore: bool,
     /// Minutos até uma aba em segundo plano dormir. 0 = nunca.
     pub sleep_minutes: u64,
+    /// Perguntar onde salvar a cada download (janela "Salvar como").
+    pub ask_download: bool,
+    /// Baixar as listas de bloqueio de novo a cada poucos dias.
+    pub auto_lists: bool,
+    /// Abas numa coluna à esquerda, em vez de em cima.
+    pub vertical_tabs: bool,
 }
 
 impl Default for Config {
@@ -34,6 +41,9 @@ impl Default for Config {
             allowed: BTreeSet::new(),
             restore: true,
             sleep_minutes: 15,
+            ask_download: false,
+            auto_lists: true,
+            vertical_tabs: false,
         }
     }
 }
@@ -51,6 +61,9 @@ impl Config {
                 "bloqueador" => c.adblock = value != "0",
                 "restaurar_sessao" => c.restore = value != "0",
                 "dormir_minutos" => c.sleep_minutes = value.parse().unwrap_or(c.sleep_minutes),
+                "perguntar_download" => c.ask_download = value == "1",
+                "atualizar_listas" => c.auto_lists = value != "0",
+                "abas_verticais" => c.vertical_tabs = value == "1",
                 "permitidos" => {
                     c.allowed = value
                         .split(',')
@@ -67,11 +80,14 @@ impl Config {
     pub fn serialize(&self) -> String {
         let allowed: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
         format!(
-            "busca={}\nbloqueador={}\nrestaurar_sessao={}\ndormir_minutos={}\npermitidos={}\n",
+            "busca={}\nbloqueador={}\nrestaurar_sessao={}\ndormir_minutos={}\nperguntar_download={}\natualizar_listas={}\nabas_verticais={}\npermitidos={}\n",
             self.search,
             u8::from(self.adblock),
             u8::from(self.restore),
             self.sleep_minutes,
+            u8::from(self.ask_download),
+            u8::from(self.auto_lists),
+            u8::from(self.vertical_tabs),
             allowed.join(",")
         )
     }
@@ -103,9 +119,27 @@ pub struct Store {
     pub bookmarks: Vec<Entry>,
     /// Do mais antigo para o mais novo.
     pub history: Vec<Entry>,
+    /// Zoom de cada site, em porcentagem (só os que não são 100).
+    pub zoom: BTreeMap<String, u32>,
     pub config_changed: bool,
     pub bookmarks_changed: bool,
     pub history_changed: bool,
+    pub zoom_changed: bool,
+}
+
+fn parse_zoom(text: &str) -> BTreeMap<String, u32> {
+    text.lines()
+        .filter_map(|line| {
+            let (host, percent) = line.split_once('\t')?;
+            let percent: u32 = percent.trim().parse().ok()?;
+            (!host.is_empty() && percent != 100 && (crate::zoom::MIN..=crate::zoom::MAX).contains(&percent))
+                .then(|| (host.to_string(), percent))
+        })
+        .collect()
+}
+
+fn serialize_zoom(zoom: &BTreeMap<String, u32>) -> String {
+    zoom.iter().map(|(h, p)| format!("{}\t{p}\n", one_line(h))).collect()
 }
 
 impl Store {
@@ -120,6 +154,7 @@ impl Store {
             config: Config::parse(&read("config.txt")),
             bookmarks: parse_entries(&read("favoritos.tsv")),
             history: parse_entries(&read("historico.tsv")),
+            zoom: parse_zoom(&read("zoom.tsv")),
             dir: Some(dir),
             ..Store::default()
         }
@@ -148,6 +183,9 @@ impl Store {
         {
             self.bookmarks_changed = false;
         }
+        if self.zoom_changed && self.write("zoom.tsv", &serialize_zoom(&self.zoom)).is_ok() {
+            self.zoom_changed = false;
+        }
         if self.history_changed
             && self
                 .write("historico.tsv", &serialize_entries(&self.history))
@@ -157,9 +195,51 @@ impl Store {
         }
     }
 
+    pub fn zoom_for(&self, host: &str) -> u32 {
+        self.zoom.get(host).copied().unwrap_or(100)
+    }
+
+    /// 100% não precisa ser guardado: é o padrão.
+    pub fn set_zoom(&mut self, host: &str, percent: u32) {
+        if host.is_empty() || self.zoom_for(host) == percent {
+            return;
+        }
+        if percent == 100 {
+            self.zoom.remove(host);
+        } else {
+            self.zoom.insert(host.to_string(), crate::zoom::clamp(percent));
+        }
+        self.zoom_changed = true;
+    }
+
+    pub fn load_downloads(&self) -> Vec<Saved> {
+        let text = self
+            .dir
+            .as_ref()
+            .and_then(|d| fs::read_to_string(d.join("downloads.tsv")).ok())
+            .unwrap_or_default();
+        parse_saved(&text)
+    }
+
+    pub fn save_downloads(&self, items: &[Saved]) {
+        let _ = self.write("downloads.tsv", &serialize_saved(items));
+    }
+
     pub fn save_session(&self, tabs: &[Entry], active: usize) {
         let content = format!("{active}\n{}", serialize_entries(tabs));
         let _ = self.write("sessao.tsv", &content);
+    }
+
+    /// Grupos de abas (texto do `browser::groups`, guardado em `grupos.tsv`).
+    pub fn save_groups(&self, text: &str) {
+        let _ = self.write("grupos.tsv", text);
+    }
+
+    pub fn load_groups(&self) -> String {
+        self.dir
+            .as_ref()
+            .and_then(|d| fs::read_to_string(d.join("grupos.tsv")).ok())
+            .unwrap_or_default()
     }
 
     pub fn load_session(&self) -> (Vec<Entry>, usize) {
@@ -233,6 +313,42 @@ mod tests {
         assert_eq!(loaded.history.len(), 2);
         assert_eq!(loaded.history[1].title, "B de novo");
         assert_eq!(loaded.load_session().0.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zoom_is_remembered_per_site_and_100_is_not_stored() {
+        let dir = std::env::temp_dir().join(format!("pluma-zoom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = Store::load(dir.clone());
+        assert_eq!(store.zoom_for("a.com"), 100);
+        store.set_zoom("a.com", 150);
+        store.set_zoom("b.com", 80);
+        store.set_zoom("", 120);
+        store.set_zoom("c.com", 100);
+        store.flush();
+        let mut loaded = Store::load(dir.clone());
+        assert_eq!(loaded.zoom_for("a.com"), 150);
+        assert_eq!(loaded.zoom_for("b.com"), 80);
+        assert_eq!(loaded.zoom.len(), 2);
+        // voltar para 100% apaga a entrada
+        loaded.set_zoom("a.com", 100);
+        assert_eq!(loaded.zoom_for("a.com"), 100);
+        loaded.flush();
+        assert_eq!(Store::load(dir.clone()).zoom.len(), 1);
+        // arquivo com lixo ou valores fora do limite é ignorado
+        assert_eq!(parse_zoom("a.com\tabc\n\t120\nb.com\t5\nc.com\t9000\nd.com\t100\nok.com\t125\n").len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn download_list_is_saved_and_loaded() {
+        let dir = std::env::temp_dir().join(format!("pluma-dl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::load(dir.clone());
+        assert!(store.load_downloads().is_empty());
+        store.save_downloads(&[Saved { name: "a.pdf".into(), path: "C:\\D\\a.pdf".into(), size: 7 }]);
+        assert_eq!(Store::load(dir.clone()).load_downloads()[0].size, 7);
         fs::remove_dir_all(dir).unwrap();
     }
 

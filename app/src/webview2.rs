@@ -8,15 +8,18 @@ use std::time::{Duration, Instant};
 
 use pluma_core::adblock;
 use pluma_core::browser::Id;
-use pluma_core::downloads::{free_path, DownloadState};
+use pluma_core::downloads::{dialog_filter, file_name, folder, free_path, DownloadState};
 use pluma_core::shield::Shield;
 use pluma_core::shortcuts;
 use tao::event_loop::EventLoopProxy;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
     ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
-    HistoryChangedEventHandler, StateChangedEventHandler, WebResourceRequestedEventHandler,
+    FindActiveMatchIndexChangedEventHandler, FocusChangedEventHandler, FindMatchCountChangedEventHandler,
+    FindStartCompletedHandler, HistoryChangedEventHandler, StateChangedEventHandler,
+    WebResourceRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PWSTR};
 use windows::Win32::System::Com::IStream;
@@ -25,6 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use wry::{WebView, WebViewExtWindows};
 
+use crate::dialogs;
 use crate::window::UserEvent;
 
 fn kind_of(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> u16 {
@@ -183,16 +187,30 @@ pub fn attach_shortcuts(view: &WebView, proxy: EventLoopProxy<UserEvent>) -> Res
 /// Fica só no fio da janela (nunca é enviado entre fios), como as outras partilhas com `Rc`.
 pub type Operations = Rc<RefCell<HashMap<u32, (Id, ICoreWebView2DownloadOperation)>>>;
 
+/// O que a janela "Salvar como" precisa saber. Fica só no fio da janela, como `Operations`.
+#[derive(Clone)]
+pub struct Ask {
+    /// A configuração "perguntar onde salvar cada download".
+    pub enabled: Rc<Cell<bool>>,
+    /// Há uma janela "Salvar como" aberta agora (outro download começou enquanto isso).
+    pub open: Rc<Cell<bool>>,
+    /// Última pasta escolhida pelo usuário, para a próxima janela abrir nela.
+    pub folder: Rc<RefCell<String>>,
+    /// A janela principal, dona da janela "Salvar como".
+    pub owner: isize,
+}
+
 /// Assume os downloads da página: escolhe um nome livre, avisa o núcleo e acompanha o
 /// progresso. Com `SetHandled`, a janelinha padrão do WebView2 não aparece; o painel
 /// Downloads do Pluma faz esse papel. O arquivo vai para a pasta que o próprio WebView2
-/// propõe (Downloads do usuário).
+/// propõe (Downloads do usuário), ou, com `ask` ligado, para onde o usuário escolher.
 pub fn attach_downloads(
     view: &WebView,
     id: Id,
     page: Rc<RefCell<String>>,
     counter: Rc<Cell<u32>>,
     operations: Operations,
+    ask: Ask,
     proxy: EventLoopProxy<UserEvent>,
 ) -> Result<()> {
     let core = view.webview().cast::<ICoreWebView2_4>()?;
@@ -208,7 +226,32 @@ pub fn attach_downloads(
             let mut proposed = PWSTR::null();
             args.ResultFilePath(&mut proposed)?;
             let proposed = take_pwstr(proposed);
-            let path = free_path(&proposed, |p| std::path::Path::new(p).exists());
+            let mut path = free_path(&proposed, |p| std::path::Path::new(p).exists());
+
+            // Perguntar onde salvar. Uma só janela por vez: se outro download começar com ela
+            // aberta, ele segue para a pasta padrão em vez de empilhar janelas.
+            if ask.enabled.get() && !ask.open.get() && !path.is_empty() {
+                let start = match ask.folder.borrow().as_str() {
+                    "" => folder(&path).to_string(),
+                    last => last.to_string(),
+                };
+                let (filter, extension) = dialog_filter(file_name(&path));
+                ask.open.set(true);
+                let picked =
+                    dialogs::save_file(ask.owner, &start, file_name(&path), &filter, &extension);
+                ask.open.set(false);
+                match picked {
+                    Some(picked) => {
+                        *ask.folder.borrow_mut() = folder(&picked).to_string();
+                        path = picked;
+                    }
+                    None => {
+                        let _ = args.SetCancel(true);
+                        let _ = proxy.send_event(UserEvent::DownloadDeclined(id));
+                        return Ok(());
+                    }
+                }
+            }
             if !path.is_empty() {
                 let _ = args.SetResultFilePath(&HSTRING::from(path.as_str()));
             }
@@ -378,6 +421,144 @@ pub fn forget_tab_downloads(operations: &Operations, tab: Id) {
     operations.borrow_mut().retain(|_, (owner, _)| *owner != tab);
 }
 
+/// A busca nativa do WebView2 de cada página. Só existe em versões do WebView2 de 2024 em diante;
+/// sem ela, a janela usa um recurso mais simples (veja `window.rs`).
+pub type Finders = Rc<RefCell<HashMap<Id, ICoreWebView2Find>>>;
+
+/// Lê a posição e o total de resultados e avisa a janela.
+fn report_find(id: Id, find: &ICoreWebView2Find, proxy: &EventLoopProxy<UserEvent>) -> Result<()> {
+    let (mut index, mut count) = (0i32, 0i32);
+    unsafe {
+        find.ActiveMatchIndex(&mut index)?;
+        find.MatchCount(&mut count)?;
+    }
+    let _ = proxy.send_event(UserEvent::FindResult(id, index, count));
+    Ok(())
+}
+
+/// Liga a busca na página. Falha (sem problema) se o WebView2 instalado for antigo.
+pub fn attach_find(
+    view: &WebView,
+    id: Id,
+    finders: Finders,
+    proxy: EventLoopProxy<UserEvent>,
+) -> Result<()> {
+    let find = unsafe { view.webview().cast::<ICoreWebView2_28>()?.Find()? };
+    let count_proxy = proxy.clone();
+    let index_proxy = proxy;
+    unsafe {
+        let count = FindMatchCountChangedEventHandler::create(Box::new(move |find, _| {
+            match find {
+                Some(find) => report_find(id, &find, &count_proxy),
+                None => Ok(()),
+            }
+        }));
+        let index = FindActiveMatchIndexChangedEventHandler::create(Box::new(move |find, _| {
+            match find {
+                Some(find) => report_find(id, &find, &index_proxy),
+                None => Ok(()),
+            }
+        }));
+        let mut token = 0i64;
+        find.add_MatchCountChanged(&count, &mut token)?;
+        find.add_ActiveMatchIndexChanged(&index, &mut token)?;
+    }
+    finders.borrow_mut().insert(id, find);
+    Ok(())
+}
+
+/// Começa (ou refaz) a busca. `false` quando esta página não tem a busca nativa.
+pub fn start_find(
+    view: &WebView,
+    finders: &Finders,
+    id: Id,
+    text: &str,
+    case_sensitive: bool,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> bool {
+    let Some(find) = finders.borrow().get(&id).cloned() else {
+        return false;
+    };
+    let started = || -> Result<()> {
+        unsafe {
+            let options = view
+                .environment()
+                .cast::<ICoreWebView2Environment15>()?
+                .CreateFindOptions()?;
+            options.SetFindTerm(&HSTRING::from(text))?;
+            options.SetIsCaseSensitive(case_sensitive)?;
+            options.SetShouldHighlightAllMatches(true)?;
+            options.SetShouldMatchWord(false)?;
+            // a barra de busca é a do Pluma, não a do WebView2
+            options.SetSuppressDefaultFindDialog(true)?;
+            let (done, done_find) = (proxy.clone(), find.clone());
+            let completed = FindStartCompletedHandler::create(Box::new(move |_| {
+                // sem aviso de mudança quando a contagem continua zero: pergunta no fim
+                report_find(id, &done_find, &done)
+            }));
+            find.Start(&options, &completed)
+        }
+    };
+    // Se a busca nativa falhar, a janela tenta o recurso simples.
+    started().is_ok()
+}
+
+pub fn step_find(finders: &Finders, id: Id, forward: bool) -> bool {
+    let Some(find) = finders.borrow().get(&id).cloned() else {
+        return false;
+    };
+    unsafe {
+        if forward {
+            find.FindNext().is_ok()
+        } else {
+            find.FindPrevious().is_ok()
+        }
+    }
+}
+
+pub fn stop_find(finders: &Finders, id: Id) {
+    if let Some(find) = finders.borrow().get(&id).cloned() {
+        let _ = unsafe { find.Stop() };
+    }
+}
+
+pub fn forget_find(finders: &Finders, id: Id) {
+    finders.borrow_mut().remove(&id);
+}
+
+/// Avisa o núcleo quando o zoom da página muda (Ctrl + roda do mouse, por exemplo).
+pub fn attach_zoom(view: &WebView, id: Id, proxy: EventLoopProxy<UserEvent>) -> Result<()> {
+    let controller = view.controller();
+    unsafe {
+        let handler = ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
+            let Some(controller) = controller else {
+                return Ok(());
+            };
+            let mut factor = 0f64;
+            controller.ZoomFactor(&mut factor)?;
+            let percent = (factor * 100.0).round().max(0.0) as u32;
+            let _ = proxy.send_event(UserEvent::Zoom(id, percent));
+            Ok(())
+        }));
+        let mut token = 0i64;
+        controller.add_ZoomFactorChanged(&handler, &mut token)
+    }
+}
+
+/// Avisa o núcleo quando o usuário clica na página (ela ganha o foco do teclado). Na tela
+/// dividida, é assim que se sabe qual das duas páginas a barra de endereço deve controlar.
+pub fn attach_focus(view: &WebView, id: Id, proxy: EventLoopProxy<UserEvent>) -> Result<()> {
+    let controller = view.controller();
+    unsafe {
+        let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+            let _ = proxy.send_event(UserEvent::PageFocused(id));
+            Ok(())
+        }));
+        let mut token = 0i64;
+        controller.add_GotFocus(&handler, &mut token)
+    }
+}
+
 /// Liga o salvamento de senhas e o preenchimento de formulários.
 pub fn enable_autofill(view: &WebView) -> Result<()> {
     unsafe {
@@ -385,6 +566,40 @@ pub fn enable_autofill(view: &WebView) -> Result<()> {
         settings.SetIsPasswordAutosaveEnabled(true)?;
         settings.SetIsGeneralAutofillEnabled(true)
     }
+}
+
+/// Troca o script dos "remendos" (anúncios de vídeo, avisos de anti-bloqueador), que o WebView2
+/// roda no começo de todo documento e quadro da página. `id` guarda o número do script
+/// registrado antes, para ele ser removido primeiro; `None` deixa a página sem o script.
+pub fn set_scriptlets(
+    view: &WebView,
+    script: Option<&str>,
+    id: &mut String,
+) -> webview2_com::Result<()> {
+    let core = view.webview();
+    if !id.is_empty() {
+        // se falhar, não há o que fazer: o número antigo não vale mais de qualquer forma
+        let _ = unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id.as_str())) };
+        id.clear();
+    }
+    let Some(script) = script else {
+        return Ok(());
+    };
+    let js = HSTRING::from(script);
+    let created = Rc::new(RefCell::new(String::new()));
+    let slot = Rc::clone(&created);
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            core.AddScriptToExecuteOnDocumentCreated(&js, &handler)
+                .map_err(Into::into)
+        }),
+        Box::new(move |error, new_id| {
+            *slot.borrow_mut() = new_id;
+            error
+        }),
+    )?;
+    *id = created.take();
+    Ok(())
 }
 
 pub fn is_playing_audio(view: &WebView) -> bool {

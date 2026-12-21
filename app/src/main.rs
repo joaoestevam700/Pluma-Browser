@@ -2,6 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod dialogs;
+#[cfg(windows)]
+mod importer;
+#[cfg(windows)]
+mod updater;
+#[cfg(windows)]
 mod webview2;
 #[cfg(windows)]
 mod window;

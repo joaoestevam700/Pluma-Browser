@@ -49,9 +49,69 @@ pub struct Download {
     pub note: String,
 }
 
+/// O que fica guardado de um download concluído para a lista do próximo dia.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+}
+
+pub fn serialize_saved(items: &[Saved]) -> String {
+    items
+        .iter()
+        .map(|i| {
+            format!(
+                "{}\t{}\t{}\n",
+                crate::text::one_line(&i.name),
+                crate::text::one_line(&i.path),
+                i.size
+            )
+        })
+        .collect()
+}
+
+pub fn parse_saved(text: &str) -> Vec<Saved> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (name, path) = (parts.next()?, parts.next()?);
+            let size = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            (!path.is_empty()).then(|| Saved {
+                name: name.to_string(),
+                path: path.to_string(),
+                size,
+            })
+        })
+        .collect()
+}
+
 /// Última parte de um caminho, com `\` ou `/`.
 pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// A pasta de um caminho, sem a barra final ("" quando o caminho não tem pasta).
+pub fn folder(path: &str) -> &str {
+    path.rfind(['\\', '/']).map_or("", |i| &path[..i])
+}
+
+/// Texto do filtro da janela "Salvar como" e a extensão padrão (sem o ponto, ou vazia).
+/// O filtro usa o caractere nulo como separador, como o Windows exige, e termina com dois.
+/// Só extensões simples (letras e números) viram filtro: o nome vem da internet.
+pub fn dialog_filter(name: &str) -> (String, String) {
+    let ext = match name.rfind('.') {
+        Some(i) if i > 0 => &name[i + 1..],
+        _ => "",
+    };
+    let simple = !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric());
+    let all = "Todos os arquivos (*.*)\0*.*\0\0";
+    if simple {
+        let ext = ext.to_ascii_lowercase();
+        (format!("Arquivos {} (*.{ext})\0*.{ext}\0{all}", ext.to_ascii_uppercase()), ext)
+    } else {
+        (all.to_string(), String::new())
+    }
 }
 
 /// `proposed` se o arquivo ainda não existe; senão `nome (1).ext`, `nome (2).ext`...
@@ -95,6 +155,47 @@ mod tests {
         assert_eq!(free_path("C:\\D\\.config", exists), "C:\\D\\.config (1)");
         // só com o nome do arquivo, sem pasta
         assert_eq!(free_path("a.pdf", |p| p == "a.pdf"), "a (1).pdf");
+    }
+
+    #[test]
+    fn saved_downloads_round_trip_and_ignore_junk() {
+        let items = vec![
+            Saved { name: "a\tb.pdf".into(), path: "C:\\D\\a b.pdf".into(), size: 10 },
+            Saved { name: "c.zip".into(), path: "C:\\D\\c.zip".into(), size: 0 },
+        ];
+        let text = serialize_saved(&items);
+        let loaded = parse_saved(&text);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "a b.pdf");
+        assert_eq!(loaded[1], items[1]);
+        // linhas quebradas ou sem caminho são ignoradas
+        assert_eq!(parse_saved("so-nome\n\t\t5\nx\t\t1\n\nok\tC:\\ok\tabc\n").len(), 1);
+        assert_eq!(parse_saved("ok\tC:\\ok\tabc\n")[0].size, 0);
+    }
+
+    #[test]
+    fn folders_from_paths() {
+        assert_eq!(folder("C:\\Users\\ana\\Downloads\\a.pdf"), "C:\\Users\\ana\\Downloads");
+        assert_eq!(folder("/home/ana/a.zip"), "/home/ana");
+        assert_eq!(folder("sem-pasta.txt"), "");
+    }
+
+    #[test]
+    fn dialog_filter_only_trusts_plain_extensions() {
+        let (filter, ext) = dialog_filter("relatório.PDF");
+        assert_eq!(ext, "pdf");
+        assert_eq!(
+            filter,
+            "Arquivos PDF (*.pdf)\0*.pdf\0Todos os arquivos (*.*)\0*.*\0\0"
+        );
+        // sem extensão, extensão estranha ou comprida demais: só "todos os arquivos"
+        for name in ["LEIA", ".config", "a.", "a.p*f", "a.pdf;exe", "a.abcdefghijkl", "a.p\0df"] {
+            let (filter, ext) = dialog_filter(name);
+            assert_eq!(ext, "", "{name}");
+            assert_eq!(filter, "Todos os arquivos (*.*)\0*.*\0\0", "{name}");
+        }
+        // o filtro sempre termina com dois nulos
+        assert!(dialog_filter("a.zip").0.ends_with("\0\0"));
     }
 
     #[test]

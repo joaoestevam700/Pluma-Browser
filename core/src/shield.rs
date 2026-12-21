@@ -34,6 +34,23 @@ impl Shield {
         self.blocks(page, target, adblock::POPUP) || self.blocks(page, target, adblock::SUBDOCUMENT)
     }
 
+    /// JavaScript dos "remendos" (anúncios de vídeo, avisos de anti-bloqueador), que roda no
+    /// começo de *toda* página e quadro. Vale para todos os sites de uma vez: a própria
+    /// tabela diz em quais sites cada remendo age. Os sites em que o usuário desligou o
+    /// bloqueador vão numa lista à parte, e `None` quer dizer que não há nada a fazer.
+    pub fn scriptlet_script(&self) -> Option<String> {
+        if !self.enabled || self.engine.scriptlet_count() == 0 {
+            return None;
+        }
+        let off: Vec<String> = self.allowed.iter().map(|host| json(host)).collect();
+        Some(format!(
+            "{}({},[{}]);",
+            include_str!("scriptlets.js").trim_end(),
+            json(&self.engine.scriptlet_table()),
+            off.join(",")
+        ))
+    }
+
     /// JavaScript que esconde os espaços de anúncio.
     ///
     /// Usa uma folha de estilo "construída", que a política de segurança (CSP) do site
@@ -52,5 +69,41 @@ impl Shield {
              document.__pluma=true}}catch(e){{}}}})({});",
             json(&css)
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shield(list: &str) -> Shield {
+        let mut engine = Engine::new();
+        engine.add_list(list, false);
+        Shield::new(engine)
+    }
+
+    #[test]
+    fn scriptlet_script_follows_the_switches() {
+        let mut s = shield("a.com##+js(set, x, 1)");
+        let script = s.scriptlet_script().unwrap();
+        assert!(script.contains("\\na.com\\t[\\\"set-constant\\\",\\\"x\\\",\\\"1\\\"]\\n"));
+        assert!(script.trim_end().ends_with(",[]);"));
+        s.allowed.insert("a.com".into());
+        s.allowed.insert("b.com".into());
+        assert!(s.scriptlet_script().unwrap().trim_end().ends_with(",[\"a.com\",\"b.com\"]);"));
+        s.enabled = false;
+        assert!(s.scriptlet_script().is_none());
+        assert!(shield("||ads.com^").scriptlet_script().is_none());
+    }
+
+    #[test]
+    fn built_in_list_covers_youtube() {
+        let s = shield(include_str!("../../listas/basico.txt"));
+        let script = s.scriptlet_script().expect("a lista básica traz remendos do YouTube");
+        for needle in ["ytInitialPlayerResponse.adPlacements", "json-prune-fetch-response", "/youtubei/v1/player"] {
+            assert!(script.contains(needle), "{needle}");
+        }
+        assert!(script.contains("youtube-nocookie.com"));
+        assert_eq!(s.engine.ignored_count(), 0, "nenhuma linha da lista básica pode ser ignorada");
     }
 }

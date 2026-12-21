@@ -6,16 +6,24 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::downloads::{file_name, Download, DownloadState};
+use crate::downloads::{file_name, Download, DownloadState, Saved};
+use crate::import;
 use crate::shield::Shield;
 use crate::store::{Entry, Store};
 use crate::text::{html, json};
 use crate::url;
+use crate::zoom;
+
+pub mod groups;
+pub mod view;
+use groups::{Context, Group};
 
 pub type Id = u32;
 
 /// Altura da barra (abas + endereço), em pixels lógicos.
 pub const TOOLBAR_HEIGHT: f64 = 84.0;
+/// Altura extra da barra de busca na página (aparece abaixo das abas e do endereço).
+pub const FIND_HEIGHT: f64 = 40.0;
 
 const NEW_TAB_TITLE: &str = "Nova aba";
 const PRIVATE_TAB_TITLE: &str = "Aba anônima";
@@ -38,6 +46,39 @@ pub struct Tab {
     /// quando a navegação vira um download (a página continua a mesma).
     pub previous: String,
     pub previous_title: String,
+    /// Zoom que a página está usando agora, em porcentagem.
+    pub zoom: u32,
+    /// Grupo de abas a que pertence (0 = nenhum).
+    pub group: u32,
+}
+
+/// A busca na página (Ctrl+F), da aba ativa.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Find {
+    pub open: bool,
+    pub text: String,
+    pub case_sensitive: bool,
+    /// Posição do resultado atual (começa em 1; -1 quando não há).
+    pub index: i32,
+    /// Quantos resultados existem; -1 enquanto o WebView2 ainda não respondeu.
+    pub count: i32,
+}
+
+impl Find {
+    fn new() -> Find {
+        Find {
+            open: false,
+            text: String::new(),
+            case_sensitive: false,
+            index: -1,
+            count: -1,
+        }
+    }
+
+    fn forget_result(&mut self) {
+        self.index = -1;
+        self.count = -1;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +118,9 @@ pub enum Effect {
     UiScript(String),
     /// Esconder anúncios na página.
     Cosmetic(Id),
+    /// O script dos "remendos" mudou (bloqueador ligado/desligado, site liberado): trocar em
+    /// todas as páginas abertas, antes de recarregar a atual.
+    RefreshScriptlets,
     /// Abrir o arquivo baixado com o programa padrão do Windows.
     OpenFile(String),
     /// Mostrar o arquivo baixado na pasta.
@@ -84,6 +128,22 @@ pub enum Effect {
     CancelDownload(u32),
     PauseDownload(u32),
     ResumeDownload(u32),
+    /// Começar (ou refazer) a busca na página.
+    FindStart {
+        id: Id,
+        text: String,
+        case_sensitive: bool,
+    },
+    /// Ir para o próximo (`true`) ou o anterior resultado.
+    FindStep { id: Id, forward: bool },
+    FindStop(Id),
+    /// Levar o cursor para o campo de busca da barra.
+    FocusFind,
+    /// Baixar de novo as listas de bloqueio agora (pedido do usuário).
+    UpdateLists,
+    SetZoom { id: Id, percent: u32 },
+    /// Ler os favoritos de outro navegador (nome de `import::SOURCES`) ou de um arquivo HTML.
+    ImportBookmarks(String),
     Layout,
     Render,
     Quit,
@@ -107,8 +167,36 @@ pub struct Browser {
     pub window_fullscreen: bool,
     pub store: Store,
     pub shield: Rc<RefCell<Shield>>,
-    /// Só na memória: some quando o navegador fecha.
+    /// Os concluídos (e só eles) ficam guardados para a próxima vez.
     pub downloads: Vec<Download>,
+    downloads_dirty: bool,
+    pub find: Find,
+    /// Aviso curto para o usuário (resultado de uma importação). Some ao abrir outro painel.
+    pub notice: String,
+    /// Baixando as listas de bloqueio a pedido do usuário.
+    pub lists_busy: bool,
+    /// Resultado da última atualização das listas (aparece nas configurações).
+    pub lists_note: String,
+    pub groups: Vec<Group>,
+    next_group: u32,
+    /// Menu de contexto aberto (de uma aba ou de um grupo).
+    pub context: Context,
+    groups_saved: String,
+    /// Tela dividida: as duas abas lado a lado (esquerda, direita). A ativa é uma delas.
+    pub split: Option<(Id, Id)>,
+}
+
+/// 1234567 -> "1.234.567" (como o Brasil escreve).
+fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Endereços que aparecem na barra. `about:`, `data:`, `mailto:` e afins não mudam a aba.
@@ -123,6 +211,23 @@ impl Browser {
         let mut shield = shield;
         shield.enabled = store.config.adblock;
         shield.allowed = store.config.allowed.clone();
+        let downloads: Vec<Download> = store
+            .load_downloads()
+            .into_iter()
+            .enumerate()
+            .map(|(i, saved)| Download {
+                id: i as u32 + 1,
+                tab: 0,
+                name: saved.name,
+                path: saved.path,
+                url: String::new(),
+                received: saved.size,
+                total: saved.size,
+                state: DownloadState::Done,
+                private: false,
+                note: String::new(),
+            })
+            .collect();
         Browser {
             tabs: Vec::new(),
             active: 0,
@@ -133,8 +238,23 @@ impl Browser {
             window_fullscreen: false,
             store,
             shield: Rc::new(RefCell::new(shield)),
-            downloads: Vec::new(),
+            downloads,
+            downloads_dirty: false,
+            find: Find::new(),
+            notice: String::new(),
+            lists_busy: false,
+            lists_note: String::new(),
+            groups: Vec::new(),
+            next_group: 1,
+            context: Context::None,
+            groups_saved: String::new(),
+            split: None,
         }
+    }
+
+    /// O maior número de download já usado. A janela continua a contagem a partir dele.
+    pub fn download_id_floor(&self) -> u32 {
+        self.downloads.iter().map(|d| d.id).max().unwrap_or(0)
     }
 
     pub fn tab(&self, id: Id) -> Option<&Tab> {
@@ -171,6 +291,8 @@ impl Browser {
             idle_since: 0,
             previous: String::new(),
             previous_title: String::new(),
+            zoom: 100,
+            group: 0,
         });
         id
     }
@@ -183,6 +305,8 @@ impl Browser {
             for e in &entries {
                 self.push_tab(&e.url, &e.title, false);
             }
+            let saved = self.store.load_groups();
+            self.restore_groups(&saved);
             active = self.tabs.get(index).or(self.tabs.first()).map_or(0, |t| t.id);
         }
         match url {
@@ -205,16 +329,26 @@ impl Browser {
             return Vec::new();
         }
         let previous = self.active;
+        if !self.in_split(id) {
+            self.split = None;
+        }
         if let Some(t) = self.tab_mut(previous) {
             t.idle_since = now;
+        }
+        let mut effects = Vec::new();
+        if previous != id {
+            effects.extend(self.end_find(previous));
         }
         self.active = id;
         self.panel = Panel::Closed;
         self.video_fullscreen = false;
-        let mut effects = Vec::new();
+        self.context = Context::None;
+        self.expand_group_of(id);
         if let Some(t) = self.tab_mut(id) {
             if !t.awake {
                 t.awake = true;
+                // a página nova começa em 100%; o zoom do site é aplicado quando ela navega
+                t.zoom = 100;
                 t.loading = !t.url.is_empty();
                 effects.push(Effect::Create {
                     id,
@@ -240,6 +374,13 @@ impl Browser {
             return Vec::new();
         };
         let tab = self.tabs.remove(index);
+        // fechar uma das metades desfaz a tela dividida
+        let split_ended = self.in_split(id);
+        if split_ended {
+            self.split = None;
+        }
+        self.drop_empty_groups();
+        let context_changed = self.fix_context() || split_ended;
         // Fechar a aba derruba a página, e com ela os downloads que ela estava fazendo.
         for d in &mut self.downloads {
             if d.tab == id && !d.state.finished() {
@@ -265,6 +406,9 @@ impl Browser {
             let next = self.tabs[index.min(self.tabs.len() - 1)].id;
             effects.extend(self.activate(next, now));
         } else {
+            if context_changed {
+                effects.push(Effect::Layout);
+            }
             effects.push(Effect::Render);
         }
         effects
@@ -276,6 +420,7 @@ impl Browser {
         }
         let id = self.active;
         self.panel = Panel::Closed;
+        let mut effects = self.end_find(id);
         let Some(tab) = self.tab_mut(id) else {
             return Vec::new();
         };
@@ -286,12 +431,155 @@ impl Browser {
         tab.title = url::host(&target);
         tab.url = target.clone();
         tab.loading = true;
-        vec![
+        effects.extend([
             Effect::Load { id, url: target },
             Effect::Layout,
             Effect::FocusPage(id),
             Effect::Render,
+        ]);
+        effects
+    }
+
+    // ----- busca na página -----
+
+    /// Fecha a busca (se estiver aberta) e manda a página tirar os destaques.
+    fn end_find(&mut self, tab: Id) -> Vec<Effect> {
+        if !self.find.open {
+            return Vec::new();
+        }
+        self.find.open = false;
+        self.find.forget_result();
+        vec![Effect::FindStop(tab), Effect::Layout]
+    }
+
+    fn start_find(&mut self) -> Vec<Effect> {
+        self.find.forget_result();
+        let id = self.active;
+        if self.find.text.is_empty() {
+            return vec![Effect::FindStop(id), Effect::Render];
+        }
+        vec![
+            Effect::FindStart {
+                id,
+                text: self.find.text.clone(),
+                case_sensitive: self.find.case_sensitive,
+            },
+            Effect::Render,
         ]
+    }
+
+    /// O WebView2 informou quantos resultados há e qual está em destaque.
+    pub fn find_result(&mut self, id: Id, index: i32, count: i32) -> Vec<Effect> {
+        if id != self.active || !self.find.open {
+            return Vec::new();
+        }
+        self.find.count = count.max(-1);
+        self.find.index = index.max(-1);
+        vec![Effect::Render]
+    }
+
+    // ----- importar favoritos -----
+
+    /// Chegaram os arquivos de favoritos de `kind` (vazio: não havia nenhum).
+    pub fn import_files(&mut self, kind: &str, files: &[String]) -> Vec<Effect> {
+        const MAX_BOOKMARKS: usize = 20_000;
+        let Some(html) = import::is_html(kind) else {
+            return Vec::new();
+        };
+        let label = import::label(kind);
+        let (mut found, mut added) = (0usize, 0usize);
+        for text in files {
+            let entries = if html {
+                import::from_html(text)
+            } else {
+                import::from_chromium(text)
+            };
+            for entry in entries {
+                found += 1;
+                if !self.store.is_bookmarked(&entry.url) && self.store.bookmarks.len() < MAX_BOOKMARKS {
+                    self.store.bookmarks.push(entry);
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            self.store.bookmarks_changed = true;
+        }
+        self.notice = match (files.is_empty(), found, added) {
+            (true, _, _) if html => "Não consegui ler esse arquivo.".to_string(),
+            (true, _, _) => format!("Não encontrei favoritos do {label} neste computador."),
+            (false, 0, _) => format!("Nenhum favorito encontrado no {label}."),
+            (false, _, 0) => format!("Os {found} favoritos do {label} já estavam aqui."),
+            (false, _, 1) => format!("1 favorito importado do {label}."),
+            (false, _, n) => format!("{n} favoritos importados do {label}."),
+        };
+        vec![Effect::Render]
+    }
+
+    // ----- zoom -----
+
+    /// O zoom mudou na página (Ctrl + roda do mouse, por exemplo). Fica guardado para o site,
+    /// menos em aba anônima, que não deixa rastro.
+    pub fn zoom_changed(&mut self, id: Id, percent: u32) -> Vec<Effect> {
+        let percent = zoom::clamp(percent);
+        let Some(t) = self.tab_mut(id) else {
+            return Vec::new();
+        };
+        if t.zoom == percent {
+            return Vec::new();
+        }
+        t.zoom = percent;
+        let (host, private) = (url::host(&t.url), t.private);
+        if !private {
+            self.store.set_zoom(&host, percent);
+        }
+        vec![Effect::Render]
+    }
+
+    fn zoom_command(&mut self, arg: &str) -> Vec<Effect> {
+        let id = self.active;
+        let Some(t) = self.tab(id) else {
+            return Vec::new();
+        };
+        // a página "Nova aba" não tem site
+        if url::host(&t.url).is_empty() {
+            return Vec::new();
+        }
+        let next = match arg {
+            "in" => zoom::step(t.zoom, true),
+            "out" => zoom::step(t.zoom, false),
+            "reset" => 100,
+            _ => return Vec::new(),
+        };
+        let effects = self.zoom_changed(id, next);
+        if effects.is_empty() {
+            return effects;
+        }
+        vec![Effect::SetZoom { id, percent: next }, Effect::Render]
+    }
+
+    /// Terminou uma rodada de atualização das listas. `rules` é quantas regras estão ativas
+    /// agora; o motor novo (se algo foi baixado) já foi posto no lugar pela janela.
+    pub fn lists_done(&mut self, downloaded: usize, failed: usize, rules: usize, manual: bool) -> Vec<Effect> {
+        self.lists_busy = false;
+        let note = if downloaded > 0 {
+            let plural = if downloaded == 1 { "lista atualizada" } else { "listas atualizadas" };
+            format!("{downloaded} {plural}. {} regras ativas.", group_thousands(rules))
+        } else if failed > 0 && manual {
+            "Não consegui baixar as listas agora. Confira a conexão com a internet.".to_string()
+        } else if manual {
+            "Nada para atualizar.".to_string()
+        } else {
+            // rodada automática sem novidade: não incomoda
+            return vec![Effect::Render];
+        };
+        self.lists_note = note;
+        if downloaded > 0 {
+            // o conjunto de remendos pode ter mudado
+            vec![Effect::RefreshScriptlets, Effect::Render]
+        } else {
+            vec![Effect::Render]
+        }
     }
 
     fn save_config(&mut self) {
@@ -378,7 +666,8 @@ impl Browser {
                 tab.blocked = 0;
                 tab.loading = false;
                 self.panel = Panel::Closed;
-                vec![
+                let mut effects = self.end_find(id);
+                effects.extend([
                     Effect::Load {
                         id,
                         url: String::new(),
@@ -386,7 +675,62 @@ impl Browser {
                     Effect::Layout,
                     Effect::Render,
                     Effect::FocusAddress,
-                ]
+                ]);
+                effects
+            }
+            "find" => {
+                if self.panel != Panel::Closed || self.tab(id).is_none() {
+                    return Vec::new();
+                }
+                self.window_fullscreen = false;
+                let was_open = self.find.open;
+                self.find.open = true;
+                let mut effects = vec![Effect::Layout, Effect::Render, Effect::FocusFind];
+                if !was_open && !self.find.text.is_empty() {
+                    effects.extend(self.start_find());
+                }
+                effects
+            }
+            "find-text" if self.find.open => {
+                self.find.text = crate::text::one_line(arg).chars().take(200).collect();
+                self.start_find()
+            }
+            "find-case" if self.find.open => {
+                self.find.case_sensitive = arg == "1";
+                if self.find.text.is_empty() {
+                    return vec![Effect::Render];
+                }
+                self.start_find()
+            }
+            "find-next" | "find-prev" if self.find.open && !self.find.text.is_empty() => {
+                vec![Effect::FindStep {
+                    id,
+                    forward: name == "find-next",
+                }]
+            }
+            "find-close" => {
+                let mut effects = self.end_find(id);
+                if !effects.is_empty() {
+                    effects.extend([Effect::Render, Effect::FocusPage(id)]);
+                }
+                effects
+            }
+            "zoom" => self.zoom_command(arg),
+            "split" => self.split_command(None),
+            "split-with" => match arg.parse::<Id>() {
+                Ok(partner) => self.split_command(Some(partner)),
+                Err(_) => Vec::new(),
+            },
+            "vertical" => self.vertical_command(arg),
+            "tab-menu" | "group-menu" | "context-close" | "group-new" | "group-add"
+            | "group-remove" | "group-rename" | "group-color" | "group-toggle"
+            | "group-ungroup" | "group-close" => self.group_command(name, arg, now),
+            "import" => {
+                if import::is_html(arg).is_none() {
+                    return Vec::new();
+                }
+                self.notice.clear();
+                vec![Effect::ImportBookmarks(arg.to_string()), Effect::Render]
             }
             "focus-address" => {
                 self.window_fullscreen = false;
@@ -409,6 +753,7 @@ impl Browser {
                 vec![Effect::Render]
             }
             "panel" => {
+                self.notice.clear();
                 let wanted = match arg {
                     "history" => Panel::History,
                     "bookmarks" => Panel::Bookmarks,
@@ -421,7 +766,11 @@ impl Browser {
                 } else {
                     wanted
                 };
-                let mut effects = vec![Effect::Layout, Effect::Render];
+                let mut effects = Vec::new();
+                if self.panel != Panel::Closed {
+                    effects.extend(self.end_find(id));
+                }
+                effects.extend([Effect::Layout, Effect::Render]);
                 if self.panel == Panel::Closed {
                     effects.push(Effect::FocusPage(id));
                 }
@@ -436,15 +785,37 @@ impl Browser {
                     self.store.config.allowed.insert(host);
                 }
                 self.save_config();
-                self.reload_active()
+                let mut effects = vec![Effect::RefreshScriptlets];
+                effects.extend(self.reload_active());
+                effects
             }
             "adblock" => {
                 self.store.config.adblock = !self.store.config.adblock;
                 self.save_config();
-                self.reload_active()
+                let mut effects = vec![Effect::RefreshScriptlets];
+                effects.extend(self.reload_active());
+                effects
             }
             "search" if url::SEARCH_ENGINES.iter().any(|e| e.0 == arg) => {
                 self.store.config.search = arg.to_string();
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "auto-lists" => {
+                self.store.config.auto_lists = arg == "1";
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "update-lists" => {
+                if self.lists_busy {
+                    return Vec::new();
+                }
+                self.lists_busy = true;
+                self.lists_note = "Baixando as listas…".to_string();
+                vec![Effect::UpdateLists, Effect::Render]
+            }
+            "ask-download" => {
+                self.store.config.ask_download = arg == "1";
                 self.save_config();
                 vec![Effect::Render]
             }
@@ -477,6 +848,7 @@ impl Browser {
             },
             "download-clear" => {
                 self.downloads.retain(|d| !d.state.finished());
+                self.downloads_dirty = true;
                 vec![Effect::Render]
             }
             _ => Vec::new(),
@@ -509,10 +881,38 @@ impl Browser {
             ("download-show", DownloadState::Done) => vec![Effect::ShowFile(d.path.clone())],
             ("download-remove", state) if state.finished() => {
                 self.downloads.retain(|d| d.id != id);
+                self.downloads_dirty = true;
                 vec![Effect::Render]
             }
             _ => Vec::new(),
         }
+    }
+
+
+    /// Um link que vira download não troca a página. Se a barra já mostrava o endereço do
+    /// arquivo, volta ao de antes (senão a sessão salvaria o endereço do arquivo).
+    fn undo_download_navigation(&mut self, tab: Id) {
+        let Some(t) = self.tab_mut(tab) else { return };
+        if !t.loading {
+            return;
+        }
+        t.loading = false;
+        t.url = std::mem::take(&mut t.previous);
+        t.title = std::mem::take(&mut t.previous_title);
+        if t.title.is_empty() {
+            t.title = match (t.url.is_empty(), t.private) {
+                (true, true) => PRIVATE_TAB_TITLE.to_string(),
+                (true, false) => NEW_TAB_TITLE.to_string(),
+                (false, _) => url::host(&t.url),
+            };
+        }
+    }
+
+    /// O usuário fechou a janela "Salvar como" sem escolher: não há download, e a aba
+    /// continua na página em que estava.
+    pub fn download_declined(&mut self, tab: Id) -> Vec<Effect> {
+        self.undo_download_navigation(tab);
+        vec![Effect::Render]
     }
 
     /// Um download começou. `id` é escolhido por quem chama (a janela) e identifica o
@@ -529,22 +929,7 @@ impl Browser {
             return Vec::new();
         }
         let private = self.tab(tab).is_some_and(|t| t.private);
-        if let Some(t) = self.tab_mut(tab) {
-            // Um link que vira download não troca a página. Se a barra já mostrava o endereço
-            // do arquivo, volta ao de antes (senão a sessão salvaria o endereço do arquivo).
-            if t.loading {
-                t.loading = false;
-                t.url = std::mem::take(&mut t.previous);
-                t.title = std::mem::take(&mut t.previous_title);
-                if t.title.is_empty() {
-                    t.title = match (t.url.is_empty(), private) {
-                        (true, true) => PRIVATE_TAB_TITLE.to_string(),
-                        (true, false) => NEW_TAB_TITLE.to_string(),
-                        (false, _) => url::host(&t.url),
-                    };
-                }
-            }
-        }
+        self.undo_download_navigation(tab);
         let name = match file_name(path) {
             "" => "arquivo",
             name => name,
@@ -566,6 +951,7 @@ impl Browser {
             match self.downloads.iter().position(|d| d.state.finished()) {
                 Some(i) => {
                     self.downloads.remove(i);
+                    self.downloads_dirty = true;
                 }
                 None => break,
             }
@@ -603,6 +989,7 @@ impl Browser {
             } else {
                 d.received = d.total;
             }
+            self.downloads_dirty = true;
         }
         vec![Effect::Render]
     }
@@ -629,6 +1016,7 @@ impl Browser {
 
     /// A página principal começou a ir para `url` (clique, redirecionamento, etc).
     pub fn navigating(&mut self, id: Id, url: &str) -> Vec<Effect> {
+        let wanted = self.store.zoom_for(&url::host(url));
         match self.tab_mut(id) {
             Some(t) if is_web(url) => {
                 if !t.loading {
@@ -641,7 +1029,14 @@ impl Browser {
                 }
                 t.loading = true;
                 t.blocked = 0;
-                vec![Effect::Render]
+                let mut effects = Vec::new();
+                // Cada site com o seu zoom. Aba anônima mantém o que a aba já tem.
+                if !t.private && t.zoom != wanted {
+                    t.zoom = wanted;
+                    effects.push(Effect::SetZoom { id, percent: wanted });
+                }
+                effects.push(Effect::Render);
+                effects
             }
             _ => Vec::new(),
         }
@@ -660,7 +1055,12 @@ impl Browser {
         if !private && url.starts_with("http") {
             self.store.add_history(&url, &title);
         }
-        vec![Effect::Cosmetic(id), Effect::Render]
+        let mut effects = vec![Effect::Cosmetic(id), Effect::Render];
+        // a busca aberta vale para a página nova também
+        if id == self.active && self.find.open && !self.find.text.is_empty() {
+            effects.extend(self.start_find());
+        }
+        effects
     }
 
     pub fn title_changed(&mut self, id: Id, title: &str) -> Vec<Effect> {
@@ -712,7 +1112,11 @@ impl Browser {
             return Vec::new();
         }
         let private = self.tab(opener).is_some_and(|t| t.private);
-        self.open_tab(url, private, now)
+        let effects = self.open_tab(url, private, now);
+        // o link aberto de uma aba de grupo fica no mesmo grupo
+        let opened = self.active;
+        self.join_group_of(opener, opened);
+        effects
     }
 
     pub fn video_fullscreen(&mut self, id: Id, on: bool) -> Vec<Effect> {
@@ -738,6 +1142,7 @@ impl Browser {
                 t.awake
                     && !t.private
                     && t.id != self.active
+                    && !self.in_split(t.id)
                     && now.saturating_sub(t.idle_since) >= limit
                     && !self.downloading(t.id)
             })
@@ -746,7 +1151,7 @@ impl Browser {
     }
 
     pub fn put_to_sleep(&mut self, id: Id) -> Vec<Effect> {
-        if id == self.active || self.downloading(id) {
+        if id == self.active || self.in_split(id) || self.downloading(id) {
             return Vec::new();
         }
         match self.tab_mut(id) {
@@ -777,7 +1182,29 @@ impl Browser {
         if self.video_fullscreen || self.window_fullscreen {
             return (None, Some(full));
         }
-        let bar = ((TOOLBAR_HEIGHT * scale).round() as u32).min(height);
+        let extra = if self.find.open { FIND_HEIGHT } else { 0.0 }
+            + if self.context != Context::None {
+                view::CONTEXT_HEIGHT
+            } else {
+                0.0
+            };
+        let px = |v: f64| ((v * scale).round() as u32).min(height);
+        if self.store.config.vertical_tabs {
+            // A barra cobre a janela inteira (coluna de abas à esquerda, endereço em cima) e
+            // as páginas ficam por cima dela, na parte que sobra.
+            let left = ((view::SIDEBAR_WIDTH * scale).round() as u32).min(width);
+            let top = px(view::VERTICAL_BAR_HEIGHT + extra);
+            return (
+                Some(full),
+                Some(Area {
+                    x: left,
+                    y: top,
+                    width: width - left,
+                    height: height - top,
+                }),
+            );
+        }
+        let bar = px(TOOLBAR_HEIGHT + extra);
         (
             Some(Area {
                 height: bar,
@@ -798,12 +1225,13 @@ impl Browser {
             .iter()
             .map(|t| {
                 format!(
-                    "{{\"id\":{},\"title\":{},\"private\":{},\"loading\":{},\"asleep\":{}}}",
+                    "{{\"id\":{},\"title\":{},\"private\":{},\"loading\":{},\"asleep\":{},\"group\":{}}}",
                     t.id,
                     json(&t.title),
                     t.private,
                     t.loading,
-                    !t.awake
+                    !t.awake,
+                    t.group
                 )
             })
             .collect();
@@ -820,13 +1248,18 @@ impl Browser {
             .iter()
             .map(|e| format!("[{},{}]", json(e.0), json(e.1)))
             .collect();
+        let groups: Vec<String> = self
+            .groups
+            .iter()
+            .map(|g| groups::group_json(g, self.tabs.iter().filter(|t| t.group == g.id).count()))
+            .collect();
         let downloads: Vec<String> = self.downloads.iter().map(download_json).collect();
         let downloading = self.downloads.iter().filter(|d| !d.state.finished()).count();
         format!(
             "{{\"tabs\":[{}],\"active\":{},\"url\":{},\"canBack\":{},\"canForward\":{},\
              \"loading\":{},\"private\":{},\"blocked\":{},\"shieldOn\":{},\"adblock\":{},\
              \"bookmarked\":{},\"panel\":{},\"items\":[{}],\"search\":{},\"engines\":[{}],\
-             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{}}}",
+             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{},\"askDownload\":{},\"find\":{{\"open\":{},\"text\":{},\"case\":{},\"index\":{},\"count\":{}}},\"zoom\":{},\"notice\":{},\"autoLists\":{},\"listsBusy\":{},\"listsNote\":{},\"groups\":[{}],\"context\":{},\"vertical\":{},\"split\":[{}]}}",
             tabs.join(","),
             self.active,
             json(url),
@@ -847,6 +1280,21 @@ impl Browser {
             shield.engine.rule_count(),
             downloads.join(","),
             downloading,
+            config.ask_download,
+            self.find.open,
+            json(&self.find.text),
+            self.find.case_sensitive,
+            self.find.index,
+            self.find.count,
+            tab.map_or(100, |t| t.zoom),
+            json(&self.notice),
+            config.auto_lists,
+            self.lists_busy,
+            json(&self.lists_note),
+            groups.join(","),
+            self.context.json(),
+            config.vertical_tabs,
+            self.split.map_or(String::new(), |(l, r)| format!("{l},{r}")),
         )
     }
 
@@ -894,6 +1342,25 @@ impl Browser {
             })
             .collect();
         self.store.save_session(&entries, active);
+        let groups = self.groups_text();
+        if groups != self.groups_saved {
+            self.store.save_groups(&groups);
+            self.groups_saved = groups;
+        }
+        if self.downloads_dirty {
+            self.downloads_dirty = false;
+            let saved: Vec<Saved> = self
+                .downloads
+                .iter()
+                .filter(|d| d.state == DownloadState::Done && !d.private)
+                .map(|d| Saved {
+                    name: d.name.clone(),
+                    path: d.path.clone(),
+                    size: d.total,
+                })
+                .collect();
+            self.store.save_downloads(&saved);
+        }
     }
 }
 
@@ -1039,14 +1506,59 @@ mod tests {
             )
         };
         assert!(blocks(&b));
-        assert!(b.command("shield", 2).contains(&Effect::Reload(1)));
+        let fx = b.command("shield", 2);
+        assert!(fx.contains(&Effect::Reload(1)));
+        // o script dos remendos é trocado *antes* de recarregar a página
+        let at = |e: &Effect| fx.iter().position(|x| x == e).unwrap();
+        assert!(at(&Effect::RefreshScriptlets) < at(&Effect::Reload(1)));
         assert!(!blocks(&b));
         assert!(b.shield.borrow().cosmetic_script("https://jornal.com").is_none());
         assert!(b.shield.borrow().cosmetic_script("https://outro.com").is_some());
         b.command("shield", 3);
         assert!(blocks(&b));
-        b.command("adblock", 4);
+        let fx = b.command("adblock", 4);
+        assert!(fx.contains(&Effect::RefreshScriptlets));
         assert!(!blocks(&b));
+    }
+
+    #[test]
+    fn list_updates_report_and_persist_the_switch() {
+        let mut b = started();
+        let state = |b: &Browser| b.state_json();
+        assert!(state(&b).contains("\"autoLists\":true") && state(&b).contains("\"listsBusy\":false"));
+        // pedido do usuário
+        let fx = b.command("update-lists", 1);
+        assert_eq!(fx, vec![Effect::UpdateLists, Effect::Render]);
+        assert!(state(&b).contains("\"listsBusy\":true") && state(&b).contains("Baixando as listas"));
+        assert!(b.command("update-lists", 2).is_empty(), "um pedido de cada vez");
+        // terminou com novidades: troca os remendos e mostra o resumo
+        let fx = b.lists_done(3, 1, 123_456, true);
+        assert!(fx.contains(&Effect::RefreshScriptlets));
+        assert_eq!(b.lists_note, "3 listas atualizadas. 123.456 regras ativas.");
+        assert!(state(&b).contains("\"listsBusy\":false"));
+        b.lists_done(1, 0, 999, true);
+        assert_eq!(b.lists_note, "1 lista atualizada. 999 regras ativas.");
+        // falhou / nada a fazer: só quando o usuário pediu
+        b.lists_done(0, 2, 5, true);
+        assert!(b.lists_note.starts_with("Não consegui baixar"));
+        b.lists_done(0, 0, 5, true);
+        assert_eq!(b.lists_note, "Nada para atualizar.");
+        b.lists_done(0, 3, 5, false);
+        assert_eq!(b.lists_note, "Nada para atualizar.", "rodada automática que falha não incomoda");
+        // a chave liga/desliga e vai para o disco
+        b.command("auto-lists\t0", 3);
+        assert!(!b.store.config.auto_lists && state(&b).contains("\"autoLists\":false"));
+        let saved = b.store.config.serialize();
+        assert!(!crate::store::Config::parse(&saved).auto_lists);
+        assert!(crate::store::Config::parse("busca=google\n").auto_lists, "padrão: ligado");
+    }
+
+    #[test]
+    fn thousands_are_grouped_the_brazilian_way() {
+        assert_eq!(group_thousands(0), "0");
+        assert_eq!(group_thousands(999), "999");
+        assert_eq!(group_thousands(1000), "1.000");
+        assert_eq!(group_thousands(1234567), "1.234.567");
     }
 
     #[test]
@@ -1219,6 +1731,304 @@ mod tests {
         b.loaded(1);
         b.download_started(1, 1, "https://cdn.a.com/x.zip", "C:\\D\\x.zip", 5);
         assert_eq!(b.tab(1).unwrap().url, "https://a.com/");
+    }
+
+    fn site(b: &mut Browser, url: &str) {
+        b.command(&format!("go\t{url}"), 1);
+        b.navigating(b.active, &format!("https://{url}/"));
+        b.loaded(b.active);
+    }
+
+    #[test]
+    fn find_opens_searches_steps_and_closes() {
+        let mut b = started();
+        site(&mut b, "a.com");
+        let effects = b.command("find", 2);
+        assert!(effects.contains(&Effect::FocusFind) && effects.contains(&Effect::Layout));
+        assert!(b.state_json().contains("\"find\":{\"open\":true"));
+        // a página perde a altura da barra de busca
+        let (_, page) = b.layout(1000, 800, 1.0);
+        assert_eq!(page.unwrap().y, (TOOLBAR_HEIGHT + FIND_HEIGHT) as u32);
+
+        let effects = b.command("find-text\tolá mundo", 3);
+        assert!(effects.contains(&Effect::FindStart { id: 1, text: "olá mundo".into(), case_sensitive: false }));
+        assert_eq!(b.find.count, -1);
+        b.find_result(1, 1, 7);
+        let json = b.state_json();
+        assert!(json.contains("\"index\":1,\"count\":7"), "{json}");
+
+        assert_eq!(b.command("find-next", 4), vec![Effect::FindStep { id: 1, forward: true }]);
+        assert_eq!(b.command("find-prev", 5), vec![Effect::FindStep { id: 1, forward: false }]);
+        let effects = b.command("find-case\t1", 6);
+        assert!(effects.contains(&Effect::FindStart { id: 1, text: "olá mundo".into(), case_sensitive: true }));
+
+        // texto vazio limpa os destaques
+        let effects = b.command("find-text\t", 7);
+        assert!(effects.contains(&Effect::FindStop(1)));
+        assert!(b.command("find-next", 8).is_empty());
+
+        let effects = b.command("find-close", 9);
+        assert!(effects.contains(&Effect::FindStop(1)) && effects.contains(&Effect::FocusPage(1)));
+        assert!(!b.find.open);
+        let (_, page) = b.layout(1000, 800, 1.0);
+        assert_eq!(page.unwrap().y, TOOLBAR_HEIGHT as u32);
+        // fechada: não faz nada, e comandos de busca são ignorados
+        assert!(b.command("find-close", 10).is_empty());
+        assert!(b.command("find-text\tx", 11).is_empty());
+        assert!(b.command("find-next", 12).is_empty());
+    }
+
+    #[test]
+    fn find_ends_when_the_context_changes_and_repeats_on_new_pages() {
+        let mut b = started();
+        site(&mut b, "a.com");
+        b.command("find", 2);
+        b.command("find-text\tabc", 3);
+        // página nova carregada: a busca é refeita
+        let effects = b.loaded(1);
+        assert!(effects.iter().any(|e| matches!(e, Effect::FindStart { .. })));
+        // trocar de aba fecha a busca da aba anterior
+        let effects = b.command("new", 4);
+        assert!(effects.contains(&Effect::FindStop(1)));
+        assert!(!b.find.open);
+        // reabrir lembra o último texto e busca de novo
+        b.command("select\t1", 5);
+        let effects = b.command("find", 6);
+        assert!(effects.iter().any(|e| matches!(e, Effect::FindStart { text, .. } if text == "abc")));
+        // abrir um painel fecha a busca
+        let effects = b.command("panel\thistory", 7);
+        assert!(effects.contains(&Effect::FindStop(1)));
+        assert!(b.command("find", 8).is_empty(), "com painel aberto não há busca");
+        // resultados de outra aba são ignorados
+        b.command("panel\thistory", 9);
+        b.command("find", 10);
+        assert!(b.find_result(99, 1, 5).is_empty());
+    }
+
+    #[test]
+    fn search_text_stays_one_short_line() {
+        let mut b = started();
+        site(&mut b, "a.com");
+        b.command("find", 2);
+        b.command(&format!("find-text\t{}", "x".repeat(500)), 3);
+        assert_eq!(b.find.text.len(), 200);
+        let json = b.state_json();
+        assert!(!json.contains('\n'));
+    }
+
+    #[test]
+    fn zoom_is_kept_per_site() {
+        let mut b = started();
+        site(&mut b, "a.com");
+        assert!(b.state_json().contains("\"zoom\":100"));
+        let effects = b.command("zoom\tin", 2);
+        assert!(effects.contains(&Effect::SetZoom { id: 1, percent: 110 }));
+        b.command("zoom\tin", 3);
+        assert_eq!(b.tab(1).unwrap().zoom, 125);
+        assert_eq!(b.store.zoom_for("a.com"), 125);
+        assert!(b.state_json().contains("\"zoom\":125"));
+
+        // outro site: volta a 100% (o WebView2 guardaria o 125% da página anterior)
+        b.command("go\tb.com", 4);
+        let effects = b.navigating(1, "https://b.com/");
+        assert!(effects.contains(&Effect::SetZoom { id: 1, percent: 100 }));
+        assert_eq!(b.store.zoom_for("b.com"), 100);
+        // voltar ao primeiro: o zoom dele é aplicado de novo
+        let effects = b.navigating(1, "https://a.com/");
+        assert!(effects.contains(&Effect::SetZoom { id: 1, percent: 125 }));
+        // navegar dentro do mesmo site não mexe no zoom
+        b.loaded(1);
+        let effects = b.navigating(1, "https://a.com/outra");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::SetZoom { .. })));
+
+        // Ctrl + roda do mouse (evento do WebView2) também fica guardado
+        b.zoom_changed(1, 175);
+        assert_eq!(b.store.zoom_for("a.com"), 175);
+        // o mesmo valor de novo não faz nada (o eco do que o próprio navegador aplicou)
+        assert!(b.zoom_changed(1, 175).is_empty());
+        // zerar apaga a entrada
+        let effects = b.command("zoom\treset", 5);
+        assert!(effects.contains(&Effect::SetZoom { id: 1, percent: 100 }));
+        assert!(b.store.zoom.is_empty());
+        // limites
+        for _ in 0..30 {
+            b.command("zoom\tin", 6);
+        }
+        assert_eq!(b.tab(1).unwrap().zoom, 500);
+        assert!(b.command("zoom\tin", 7).is_empty());
+    }
+
+    #[test]
+    fn private_tabs_do_not_remember_zoom() {
+        let mut b = started();
+        b.command("private", 1);
+        let id = b.active;
+        b.command("go\tsecreto.com", 2);
+        b.navigating(id, "https://secreto.com/");
+        b.command("zoom\tin", 3);
+        assert_eq!(b.tab(id).unwrap().zoom, 110);
+        assert!(b.store.zoom.is_empty() && !b.store.zoom_changed);
+        // numa aba anônima, trocar de site não reaplica zoom nenhum
+        let effects = b.navigating(id, "https://outro.com/");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::SetZoom { .. })));
+        // a página "Nova aba" não tem zoom
+        b.command("new", 4);
+        assert!(b.command("zoom\tin", 5).is_empty());
+    }
+
+    #[test]
+    fn a_page_woken_from_sleep_gets_its_site_zoom_again() {
+        let mut b = started();
+        site(&mut b, "a.com");
+        b.command("zoom\tin", 2);
+        b.command("new", 3);
+        b.put_to_sleep(1);
+        b.command("select\t1", 4);
+        assert_eq!(b.tab(1).unwrap().zoom, 100, "página nova começa em 100%");
+        let effects = b.navigating(1, "https://a.com/");
+        assert!(effects.contains(&Effect::SetZoom { id: 1, percent: 110 }));
+    }
+
+    #[test]
+    fn finished_downloads_are_kept_for_next_time() {
+        let dir = std::env::temp_dir().join(format!("pluma-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shield = || Shield::new(crate::adblock::Engine::new());
+        let mut b = Browser::new(Store::load(dir.clone()), shield());
+        b.command("new", 1);
+        b.download_started(1, 1, "https://x.com/a.pdf", "C:\\D\\a.pdf", 100);
+        b.download_started(2, 1, "https://x.com/b.zip", "C:\\D\\b.zip", 100);
+        b.download_started(3, 1, "https://x.com/c.zip", "C:\\D\\c.zip", 100);
+        b.download_state(1, DownloadState::Done);
+        b.download_state(2, DownloadState::Failed);
+        // o 3 continua baixando: nada de guardar o que não terminou
+        b.save();
+
+        let b2 = Browser::new(Store::load(dir.clone()), shield());
+        assert_eq!(b2.downloads.len(), 1);
+        let d = &b2.downloads[0];
+        assert_eq!((d.name.as_str(), d.state, d.total), ("a.pdf", DownloadState::Done, 100));
+        assert_eq!(b2.download_id_floor(), 1);
+        // abrir e mostrar funcionam com o caminho guardado
+        let mut b2 = b2;
+        assert_eq!(b2.command("download-open\t1", 2), vec![Effect::OpenFile("C:\\D\\a.pdf".into())]);
+        // remover apaga também do arquivo
+        b2.command("download-remove\t1", 3);
+        b2.save();
+        assert!(Browser::new(Store::load(dir.clone()), shield()).downloads.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn private_downloads_are_never_saved() {
+        let dir = std::env::temp_dir().join(format!("pluma-keep2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut b = Browser::new(Store::load(dir.clone()), Shield::new(crate::adblock::Engine::new()));
+        b.command("private", 1);
+        b.download_started(1, b.active, "https://x.com/s.pdf", "C:\\D\\segredo.pdf", 5);
+        b.download_state(1, DownloadState::Done);
+        b.save();
+        let text = std::fs::read_to_string(dir.join("downloads.tsv")).unwrap_or_default();
+        assert!(!text.contains("segredo"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn importing_bookmarks_merges_without_duplicates_and_explains_the_result() {
+        let mut b = started();
+        b.store.toggle_bookmark("https://jornal.com/", "Meu jornal");
+        b.store.bookmarks_changed = false;
+        let chrome = r#"{"roots":{"bookmark_bar":{"children":[
+            {"type":"url","name":"Jornal","url":"https://jornal.com/"},
+            {"type":"url","name":"Novo","url":"https://novo.com/"},
+            {"type":"url","name":"Mau","url":"javascript:alert(1)"}]}}}"#;
+
+        let effects = b.command("import\tchrome", 1);
+        assert_eq!(effects, vec![Effect::ImportBookmarks("chrome".into()), Effect::Render]);
+        b.import_files("chrome", &[chrome.to_string()]);
+        assert_eq!(b.store.bookmarks.len(), 2);
+        assert_eq!(b.store.bookmarks[0].title, "Meu jornal", "o que já existia não é trocado");
+        assert!(b.store.bookmarks_changed);
+        assert_eq!(b.notice, "1 favorito importado do Chrome.");
+        assert!(b.state_json().contains("1 favorito importado do Chrome."));
+
+        // de novo: nada de novo
+        b.store.bookmarks_changed = false;
+        b.import_files("chrome", &[chrome.to_string()]);
+        assert_eq!(b.notice, "Os 2 favoritos do Chrome já estavam aqui.");
+        assert!(!b.store.bookmarks_changed);
+
+        b.import_files("edge", &[]);
+        assert_eq!(b.notice, "Não encontrei favoritos do Edge neste computador.");
+        b.import_files("brave", &["isto não é json".into()]);
+        assert_eq!(b.notice, "Nenhum favorito encontrado no Brave.");
+        b.import_files("html", &[]);
+        assert_eq!(b.notice, "Não consegui ler esse arquivo.");
+        b.import_files("html", &["<A HREF=\"https://a.com/\">A</A><A HREF=\"https://b.com/\">B</A>".into()]);
+        assert_eq!(b.notice, "2 favoritos importados do arquivo.");
+
+        // o aviso some quando se muda de painel
+        b.command("panel\tbookmarks", 2);
+        assert_eq!(b.notice, "");
+    }
+
+    #[test]
+    fn only_known_import_sources_are_accepted() {
+        let mut b = started();
+        for bad in ["", "html2", "../../x", "C:\\Users", "chrome\tedge", "CHROME"] {
+            assert!(b.command(&format!("import\t{bad}"), 1).is_empty(), "{bad:?}");
+            assert!(b.import_files(bad, &["x".into()]).is_empty());
+        }
+        assert!(b.store.bookmarks.is_empty());
+        for good in ["chrome", "edge", "brave", "vivaldi", "opera", "html"] {
+            assert!(!b.command(&format!("import\t{good}"), 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn imported_titles_cannot_break_the_toolbar_data() {
+        let mut b = started();
+        let hostile = r#"{"roots":{"x":{"children":[{"type":"url","name":"</script><img src=x onerror=alert(1)>\n\t","url":"https://a.com/\"x"}]}}}"#;
+        b.import_files("chrome", &[hostile.to_string()]);
+        b.command("panel\tbookmarks", 1);
+        let json = b.state_json();
+        assert!(!json.contains('\n'));
+        // as aspas e o resto vêm escapados dentro do JSON (a barra só usa textContent)
+        assert!(json.contains("\\\"x"));
+    }
+
+    #[test]
+    fn asking_where_to_save_is_a_setting_that_survives_restarts() {
+        let mut b = started();
+        assert!(b.state_json().contains("\"askDownload\":false"));
+        b.command("ask-download\t1", 1);
+        assert!(b.state_json().contains("\"askDownload\":true"));
+        assert!(b.store.config_changed);
+        let saved = b.store.config.serialize();
+        assert!(crate::store::Config::parse(&saved).ask_download);
+        b.command("ask-download\t0", 2);
+        assert!(!b.store.config.ask_download);
+        // arquivo antigo, sem a linha nova: continua desligado
+        assert!(!crate::store::Config::parse("busca=google\n").ask_download);
+    }
+
+    #[test]
+    fn closing_the_save_dialog_leaves_the_page_alone() {
+        let mut b = started();
+        b.command("go\tsite.com", 1);
+        b.navigating(1, "https://site.com/");
+        b.loaded(1);
+        b.title_changed(1, "Meu site");
+        b.command("go\tsite.com/arquivo.pdf", 2);
+        b.navigating(1, "https://site.com/arquivo.pdf");
+        assert_eq!(b.tab(1).unwrap().url, "https://site.com/arquivo.pdf");
+        let effects = b.download_declined(1);
+        assert_eq!(effects, vec![Effect::Render]);
+        let t = b.tab(1).unwrap();
+        assert_eq!((t.url.as_str(), t.title.as_str(), t.loading), ("https://site.com/", "Meu site", false));
+        assert!(b.downloads.is_empty());
+        // aba que não existe mais: nada acontece
+        assert_eq!(b.download_declined(99), vec![Effect::Render]);
     }
 
     #[test]

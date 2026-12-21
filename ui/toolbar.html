@@ -13,7 +13,7 @@ body{display:flex;flex-direction:column;background:var(--raised);color:var(--ink
 button,input,select{font:inherit;color:inherit}
 button{background:none;border:0;cursor:pointer}
 button:focus-visible,select:focus-visible,input[type=checkbox]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
-header{flex:none;height:84px;border-bottom:1px solid var(--line)}
+header{flex:none;border-bottom:1px solid var(--line)}
 #strip{height:38px;display:flex;align-items:flex-end;gap:4px;padding:0 8px;background:var(--bg)}
 #tabs{display:flex;gap:2px;min-width:0;overflow:hidden}
 .tab{flex:0 1 220px;width:220px;min-width:44px;height:32px;display:flex;align-items:center;gap:6px;padding:0 4px 0 10px;border-radius:10px 10px 0 0;color:var(--muted);cursor:default;overflow:hidden}
@@ -72,15 +72,52 @@ dd{color:var(--muted)}
 .download progress{width:100%;height:6px;accent-color:var(--accent)}
 .actions{flex:none;display:flex;gap:6px}
 .btn.small{padding:3px 10px;font-size:12px}
+.g-cinza{--g:#6b7280}.g-azul{--g:#2563eb}.g-vermelho{--g:#dc2626}.g-amarelo{--g:#b7791f}.g-verde{--g:#16a34a}.g-rosa{--g:#db2777}.g-roxo{--g:#7c3aed}.g-ciano{--g:#0891b2}
+.chip{flex:none;align-self:center;display:inline-flex;align-items:center;gap:5px;height:24px;max-width:150px;padding:0 9px;margin:0 2px 2px;border-radius:12px;background:var(--g);color:#fff;font-size:12px;font-weight:600}
+.chip .gname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip .gcount{font-weight:400;opacity:.85}
+.chip.collapsed{opacity:.8}
+.tab.grouped{border-top:3px solid var(--g)}
+.tab.paired{border-bottom:2px solid var(--accent)}
+#ctx{height:40px;display:flex;align-items:center;gap:6px;padding:0 8px;overflow-x:auto;white-space:nowrap;background:var(--raised);border-top:1px solid var(--line)}
+#ctx>*{flex:none}
+#ctx .ctx-title{max-width:200px;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+#ctx .grow{flex:1}
+#ctx input{width:170px;height:28px;padding:0 10px;border-radius:14px;border:1px solid var(--line);background:var(--surface);outline:none;user-select:text}
+#ctx input:focus{border-color:var(--accent)}
+.dot{width:20px;height:20px;border-radius:50%;background:var(--g);border:2px solid var(--raised);box-shadow:0 0 0 1px var(--line)}
+.dot.on{box-shadow:0 0 0 2px var(--ink)}
+.btn.small .swatch{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:50%;background:var(--g)}
+body.vertical{display:grid;grid-template-columns:220px 1fr;grid-template-rows:auto 1fr}
+body.vertical #strip{grid-column:1;grid-row:1/3;height:auto;flex-direction:column;align-items:stretch;gap:4px;padding:8px 6px;overflow-y:auto;border-right:1px solid var(--line)}
+body.vertical #tabs{flex:none;flex-direction:column;overflow:visible;gap:2px}
+body.vertical .tab{flex:none;width:auto;min-width:0;height:34px;padding-left:10px;border-radius:8px}
+body.vertical .tab.grouped{border-top:0;border-left:3px solid var(--g);border-radius:4px 8px 8px 4px;margin-left:8px}
+body.vertical .tab.paired{border-bottom:0;box-shadow:inset 0 0 0 1px var(--accent)}
+body.vertical .chip{max-width:none;margin:4px 0 0;height:28px;border-radius:8px}
+body.vertical #new{order:-1;width:100%;height:32px;margin:0 0 4px;padding:0 10px;border:1px solid var(--line);border-radius:8px;text-align:left;font-size:13px}
+body.vertical #new::after{content:" Nova aba"}
+body.vertical header{grid-column:2;grid-row:1}
+body.vertical #panel{grid-column:2;grid-row:2}
+#split.on{color:var(--accent)}
+#find{height:40px;display:flex;align-items:center;gap:4px;padding:0 8px;background:var(--raised);border-top:1px solid var(--line)}
+#find-text{flex:0 1 320px;min-width:80px;height:28px;padding:0 12px;border-radius:14px;border:1px solid var(--line);background:var(--surface);outline:none;user-select:text}
+#find-text:focus{border-color:var(--accent)}
+#find-count{min-width:92px;padding:0 6px;font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted)}
+#find-count.none{color:#b45309}
+#find-case{font-size:12px;font-weight:600}
+#zoom{min-width:0;height:24px;padding:0 8px;border-radius:12px;font-size:11px;font-variant-numeric:tabular-nums;background:var(--raised);border:1px solid var(--line)}
+.import{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:12px;color:var(--muted)}
+.notice{padding:8px 12px;margin-bottom:12px;border-radius:8px;background:var(--surface);border:1px solid var(--accent)}
 .tag{margin-right:6px;padding:0 6px;border-radius:6px;background:var(--private);color:var(--ink);font-size:11px}
 </style>
 </head>
 <body>
-<header>
   <div id="strip">
     <div id="tabs" role="tablist"></div>
     <button id="new" title="Nova aba (Ctrl+T)" aria-label="Nova aba">+</button>
   </div>
+<header>
   <div id="bar">
     <button class="icon" id="back" title="Voltar (Alt+←)" aria-label="Voltar"><svg viewBox="0 0 24 24"><path d="M19 12H5M12 5l-7 7 7 7"/></svg></button>
     <button class="icon" id="forward" title="Avançar (Alt+→)" aria-label="Avançar"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>
@@ -90,13 +127,24 @@ dd{color:var(--muted)}
       <span id="kind"></span>
       <input id="address" list="suggestions" spellcheck="false" placeholder="Pesquise ou digite um endereço" aria-label="Endereço">
       <button type="button" class="icon" id="star" title="Favoritar (Ctrl+D)" aria-label="Favoritar"><svg viewBox="0 0 24 24"><path d="M12 4l2.4 5 5.6.8-4 3.9 1 5.5-5-2.7-5 2.7 1-5.5-4-3.9 5.6-.8z"/></svg></button>
+      <button type="button" class="icon" id="zoom" hidden aria-label="Zoom da página"></button>
     </form>
     <button class="icon" id="shield" aria-label="Bloqueador neste site"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/></svg><span id="count"></span></button>
+    <button class="icon" id="split" title="Tela dividida: duas abas lado a lado (Ctrl+Shift+S)" aria-label="Tela dividida"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM12 5v14"/></svg></button>
     <button class="icon" id="history" title="Histórico (Ctrl+H)" aria-label="Histórico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg></button>
     <button class="icon" id="bookmarks" title="Favoritos (Ctrl+Shift+O)" aria-label="Favoritos"><svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z"/></svg></button>
     <button class="icon" id="downloads" title="Downloads (Ctrl+J)" aria-label="Downloads"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg><span id="dlcount"></span></button>
     <button class="icon" id="settings" title="Configurações" aria-label="Configurações"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
   </div>
+  <div id="find" role="search" hidden>
+    <input id="find-text" spellcheck="false" placeholder="Procurar na página" aria-label="Procurar na página">
+    <span id="find-count" aria-live="polite"></span>
+    <button class="icon" id="find-case" aria-pressed="false" title="Diferenciar maiúsculas de minúsculas" aria-label="Diferenciar maiúsculas de minúsculas">Aa</button>
+    <button class="icon" id="find-prev" title="Resultado anterior (Shift+Enter)" aria-label="Resultado anterior"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+    <button class="icon" id="find-next" title="Próximo resultado (Enter)" aria-label="Próximo resultado"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+    <button class="icon" id="find-close" title="Fechar (Esc)" aria-label="Fechar a busca"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div id="ctx" role="toolbar" aria-label="Opções da aba ou do grupo" hidden></div>
 </header>
 <main id="panel" hidden></main>
 <datalist id="suggestions"></datalist>
@@ -119,11 +167,20 @@ function el(tag, attributes = {}, text) {
 }
 
 function drawTabs(s) {
-  const key = JSON.stringify([s.tabs, s.active]);
+  document.body.classList.toggle('vertical', !!s.vertical);
+  const key = JSON.stringify([s.tabs, s.active, s.groups, s.split]);
   if (key === drawnTabs) return;
   drawnTabs = key;
-  $('tabs').replaceChildren(...s.tabs.map(t => {
-    const classes = ['tab', t.id === s.active && 'active', t.private && 'private', t.asleep && 'asleep'];
+  const groups = new Map(s.groups.map(g => [g.id, g]));
+  const nodes = [];
+  let lastGroup = 0;
+  for (const t of s.tabs) {
+    const group = groups.get(t.group);
+    if (group && group.id !== lastGroup) nodes.push(groupChip(group));
+    lastGroup = group ? group.id : 0;
+    if (group && group.collapsed) continue;
+    const classes = ['tab', t.id === s.active && 'active', t.private && 'private', t.asleep && 'asleep',
+      group && 'grouped ' + 'g-' + group.color, s.split.includes(t.id) && 'paired'];
     const tab = el('div', {
       class: classes.filter(Boolean).join(' '),
       role: 'tab',
@@ -136,8 +193,107 @@ function drawTabs(s) {
     tab.append(el('span', { class: 'name' }, t.title), close);
     tab.onclick = () => send('select', t.id);
     tab.onauxclick = event => { if (event.button === 1) send('close', t.id); };
-    return tab;
-  }));
+    tab.oncontextmenu = event => { event.preventDefault(); send('tab-menu', t.id); };
+    nodes.push(tab);
+  }
+  $('tabs').replaceChildren(...nodes);
+}
+
+function groupChip(g) {
+  const chip = el('button', {
+    class: 'chip g-' + g.color + (g.collapsed ? ' collapsed' : ''),
+    'aria-expanded': String(!g.collapsed),
+    title: `Grupo ${g.name}: clique para ${g.collapsed ? 'mostrar' : 'recolher'} as abas; botão direito para opções`
+  });
+  chip.append(el('span', { class: 'gname' }, g.name));
+  if (g.collapsed) chip.append(el('span', { class: 'gcount' }, '(' + g.count + ')'));
+  chip.onclick = () => send('group-toggle', g.id);
+  chip.oncontextmenu = event => { event.preventDefault(); send('group-menu', g.id); };
+  return chip;
+}
+
+// Faixa de opções de uma aba ou de um grupo (aparece embaixo da barra de endereço).
+let drawnContext = '';
+let contextOwner = '';
+function drawContext(s) {
+  const c = s.context;
+  const box = $('ctx');
+  box.hidden = !c.kind;
+  const tab = c.kind === 'tab' ? s.tabs.find(t => t.id === c.id) : null;
+  const key = JSON.stringify([c, s.groups, tab, s.active, s.split]);
+  if (key === drawnContext) return;
+  drawnContext = key;
+  if (!c.kind) { box.replaceChildren(); contextOwner = ''; return; }
+  const button = (label, action, extra) => {
+    const b = el('button', { class: 'btn small', type: 'button' }, label);
+    b.onclick = action;
+    if (extra) b.prepend(extra);
+    return b;
+  };
+  const swatch = color => el('span', { class: 'swatch g-' + color });
+  const nodes = [];
+  if (tab) {
+    nodes.push(el('span', { class: 'ctx-title' }, tab.title));
+    nodes.push(button('Novo grupo', () => send('group-new', tab.id)));
+    for (const g of s.groups) {
+      if (g.id !== tab.group) nodes.push(button(g.name, () => send('group-add', tab.id, g.id), swatch(g.color)));
+    }
+    if (tab.group) nodes.push(button('Tirar do grupo', () => send('group-remove', tab.id)));
+    if (s.split.length) nodes.push(button('Desfazer tela dividida', () => send('split')));
+    else if (tab.id !== s.active) nodes.push(button('Tela dividida com a aba ativa', () => send('split-with', tab.id)));
+    nodes.push(button('Fechar aba', () => send('close', tab.id)));
+  } else if (c.kind === 'group') {
+    const g = s.groups.find(x => x.id === c.id);
+    if (!g) return box.replaceChildren();
+    const name = el('input', { id: 'group-name', maxlength: '40', spellcheck: 'false', 'aria-label': 'Nome do grupo' });
+    name.value = g.name;
+    name.onchange = () => send('group-rename', g.id, clean(name.value));
+    name.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); name.blur(); } };
+    nodes.push(name);
+    for (const color of ['cinza', 'azul', 'vermelho', 'amarelo', 'verde', 'rosa', 'roxo', 'ciano']) {
+      const dot = el('button', { class: 'dot g-' + color + (g.color === color ? ' on' : ''), type: 'button', title: color, 'aria-label': 'Cor ' + color, 'aria-pressed': String(g.color === color) });
+      dot.onclick = () => send('group-color', g.id, color);
+      nodes.push(dot);
+    }
+    nodes.push(button(g.collapsed ? 'Mostrar abas' : 'Recolher', () => send('group-toggle', g.id)));
+    nodes.push(button('Desagrupar', () => send('group-ungroup', g.id)));
+    nodes.push(button('Fechar grupo', () => send('group-close', g.id)));
+  }
+  nodes.push(el('span', { class: 'grow' }));
+  const closeButton = el('button', { class: 'icon', type: 'button', title: 'Fechar (Esc)', 'aria-label': 'Fechar as opções' });
+  closeButton.innerHTML = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+  closeButton.onclick = () => send('context-close');
+  nodes.push(closeButton);
+  box.replaceChildren(...nodes);
+  // grupo recém criado: o cursor já vai para o nome
+  const owner = c.kind + c.id;
+  if (c.kind === 'group' && owner !== contextOwner) {
+    const input = $('group-name');
+    if (input) { input.focus(); input.select(); }
+  }
+  contextOwner = owner;
+}
+
+// "Sem resultados" só aparece se a contagem continuar em zero por um instante: o WebView2
+// responde em duas etapas e o aviso piscaria a cada letra digitada.
+let noResultTimer = 0;
+function drawFind(s) {
+  const f = s.find;
+  $('find').hidden = !f.open;
+  clearTimeout(noResultTimer);
+  const count = $('find-count');
+  if (!f.open) { count.textContent = ''; return; }
+  const input = $('find-text');
+  if (document.activeElement !== input && input.value !== f.text) input.value = f.text;
+  $('find-case').classList.toggle('on', f.case);
+  $('find-case').setAttribute('aria-pressed', String(f.case));
+  count.classList.toggle('none', f.text !== '' && f.count === 0);
+  if (f.text === '' || f.count < 0) count.textContent = '';
+  else if (f.count > 0) count.textContent = f.index > 0 ? `${f.index} de ${f.count}` : `${f.count} resultados`;
+  else {
+    count.textContent = '';
+    noResultTimer = setTimeout(() => { if (state && state.find.count === 0) count.textContent = 'Sem resultados'; }, 350);
+  }
 }
 
 function entryRow(item, removable) {
@@ -179,7 +335,20 @@ function listPage(page, s) {
   };
   search.oninput = fill;
   fill();
-  page.append(head, search, list);
+  page.append(head);
+  if (s.notice) page.append(el('p', { class: 'notice', role: 'status' }, s.notice));
+  if (!history) {
+    // O Pluma lê o arquivo de favoritos do outro navegador neste computador; nada sai daqui.
+    const sources = el('div', { class: 'import' }, 'Importar de:');
+    for (const [kind, label] of [['chrome', 'Chrome'], ['edge', 'Edge'], ['brave', 'Brave'], ['vivaldi', 'Vivaldi'],
+      ['opera', 'Opera'], ['html', 'Arquivo HTML…']]) {
+      const button = el('button', { class: 'btn small', id: 'import-' + kind }, label);
+      button.onclick = () => send('import', kind);
+      sources.append(button);
+    }
+    page.append(sources);
+  }
+  page.append(search, list);
 }
 
 // ----- Downloads -----
@@ -285,7 +454,8 @@ function updateDownloads(items) {
 }
 
 function setting(title, help, control) {
-  const row = el('label', { class: 'setting' });
+  // botão dentro de <label> dispararia ao clicar no texto: só caixas e menus usam <label>
+  const row = el(control.tagName === 'BUTTON' ? 'div' : 'label', { class: 'setting' });
   const text = el('span', {}, title);
   text.append(el('small', {}, help));
   row.append(text, control);
@@ -307,6 +477,13 @@ function select(id, options, value, onchange) {
   return node;
 }
 
+function listsButton(s) {
+  const button = el('button', { class: 'btn', id: 'update-lists' }, s.listsBusy ? 'Baixando…' : 'Atualizar agora');
+  button.disabled = s.listsBusy;
+  button.onclick = () => send('update-lists');
+  return button;
+}
+
 function settingsPage(page, s) {
   const head = el('div', { class: 'head' });
   const close = el('button', { class: 'btn' }, 'Fechar');
@@ -319,16 +496,24 @@ function settingsPage(page, s) {
     ['Ctrl+T', 'Nova aba'], ['Ctrl+Shift+N', 'Aba anônima'], ['Ctrl+W', 'Fechar aba'],
     ['Ctrl+Shift+T', 'Reabrir aba fechada'], ['Ctrl+Tab', 'Próxima aba'], ['Ctrl+L', 'Ir para o endereço'],
     ['Ctrl+D', 'Favoritar'], ['Ctrl+H', 'Histórico'], ['Ctrl+J', 'Downloads'], ['Ctrl+F', 'Procurar na página'],
-    ['Ctrl + / −', 'Zoom'], ['F11', 'Tela cheia']
+    ['F3 / Shift+F3', 'Próximo / anterior resultado'], ['Ctrl+Shift+S', 'Tela dividida'], ['Ctrl + / −', 'Zoom do site'], ['Ctrl+0', 'Zoom normal'], ['F11', 'Tela cheia']
   ]) shortcuts.append(el('dt', {}, keys), el('dd', {}, what));
   page.append(
     head,
     setting('Bloqueador de anúncios', s.rules.toLocaleString('pt-BR') + ' regras carregadas',
       checkbox('adblock', s.adblock, () => send('adblock'))),
+    setting('Atualizar as listas de bloqueio sozinho', 'A cada 3 dias, com o navegador aberto; vale na próxima vez que o Pluma abrir',
+      checkbox('auto-lists', s.autoLists, v => send('auto-lists', v ? '1' : '0'))),
+    setting('Atualizar as listas agora', s.listsNote || 'Baixa de novo as listas de anúncios, rastreadores e YouTube',
+      listsButton(s)),
+    setting('Abas na vertical', 'Coluna de abas à esquerda, em vez de em cima',
+      checkbox('vertical', s.vertical, v => send('vertical', v ? '1' : '0'))),
     setting('Buscador', 'Usado quando você digita algo que não é um endereço',
       select('engine', s.engines, s.search, v => send('search', v))),
     setting('Restaurar abas', 'Reabrir as abas da última vez',
       checkbox('restore', s.restore, v => send('restore', v ? '1' : '0'))),
+    setting('Perguntar onde salvar cada download', 'Abre a janela "Salvar como"; desligado, vai direto para a pasta Downloads',
+      checkbox('ask-download', s.askDownload, v => send('ask-download', v ? '1' : '0'))),
     setting('Colocar abas paradas em repouso', 'Economiza memória; a aba recarrega quando você volta',
       select('sleep', minutes, String(s.sleep), v => send('sleep', v))),
     shortcuts
@@ -339,7 +524,7 @@ function drawPanel(s) {
   $('panel').hidden = !s.panel;
   // Downloads muda o tempo todo: a página é montada uma vez e depois só atualizada no lugar.
   const key = s.panel === 'downloads' ? 'downloads'
-    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep]) : '';
+    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep, s.askDownload, s.notice, s.autoLists, s.listsBusy, s.listsNote, s.rules, s.vertical]) : '';
   if (key !== drawnPanel) {
     drawnPanel = key;
     downloadsView = null;
@@ -379,7 +564,18 @@ window.Pluma = {
     $('downloads').title = s.dlActive > 0
       ? `${s.dlActive} ${s.dlActive === 1 ? 'download em andamento' : 'downloads em andamento'} (Ctrl+J)`
       : 'Downloads (Ctrl+J)';
+    drawFind(s);
+    drawContext(s);
+    $('split').classList.toggle('on', s.split.length === 2);
+    $('split').setAttribute('aria-pressed', String(s.split.length === 2));
+    $('zoom').hidden = s.zoom === 100;
+    $('zoom').textContent = s.zoom + '%';
+    $('zoom').title = `Zoom deste site: ${s.zoom}%. Clique para voltar a 100%.`;
     drawPanel(s);
+  },
+  focusFind() {
+    $('find-text').focus();
+    $('find-text').select();
   },
   focusAddress() {
     $('address').focus();
@@ -393,6 +589,17 @@ window.Pluma = {
 $('new').onclick = () => send('new');
 for (const name of ['back', 'forward', 'reload', 'home', 'shield']) $(name).onclick = () => send(name);
 $('star').onclick = () => send('bookmark');
+$('split').onclick = () => send('split');
+$('zoom').onclick = () => send('zoom', 'reset');
+$('find-text').oninput = () => send('find-text', clean($('find-text').value));
+$('find-text').onkeydown = event => {
+  if (event.key === 'Enter') { event.preventDefault(); send(event.shiftKey ? 'find-prev' : 'find-next'); }
+  else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); send('find-close'); }
+};
+$('find-next').onclick = () => send('find-next');
+$('find-prev').onclick = () => send('find-prev');
+$('find-case').onclick = () => send('find-case', state && state.find.case ? '0' : '1');
+$('find-close').onclick = () => send('find-close');
 for (const name of ['history', 'bookmarks', 'downloads', 'settings']) $(name).onclick = () => send('panel', name);
 $('strip').ondblclick = event => { if (event.target.id === 'strip') send('new'); };
 
@@ -411,6 +618,8 @@ document.addEventListener('keydown', event => {
   $('address').value = state.url;
   $('address').blur();
   if (state.panel) send('panel', 'none');
+  else if (state.context.kind) send('context-close');
+  else if (state.find.open && event.target !== $('address')) send('find-close');
 });
 document.addEventListener('contextmenu', event => event.preventDefault());
 

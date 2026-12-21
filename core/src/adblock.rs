@@ -6,8 +6,9 @@
 //! Para continuar rápido com dezenas de milhares de regras, cada regra é guardada em um
 //! índice: pelo nome do site (`||site.com^`) ou por uma palavra que ela exige na URL.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::text::json;
 use crate::url;
 
 pub const DOCUMENT: u16 = 1 << 0;
@@ -426,6 +427,109 @@ fn split_cosmetic(line: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
+const MAX_SCRIPTLET_LINES: usize = 40_000;
+const MAX_SCRIPTLET_ARGS: usize = 12;
+const MAX_SCRIPTLET_ARG_LEN: usize = 1000;
+
+/// Separa os argumentos de `+js(...)`: vírgula separa, `\,` é uma vírgula de verdade e um
+/// argumento pode vir entre aspas (`'a, b'`). `None` se algo estiver fora do normal.
+fn scriptlet_args(inner: &str) -> Option<Vec<String>> {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let chars: Vec<char> = inner.chars().collect();
+    let mut args = Vec::new();
+    let mut i = 0;
+    loop {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        let mut arg = String::new();
+        let quote = chars.get(i).copied().filter(|c| matches!(c, '\'' | '"' | '`'));
+        let mut quoted = false;
+        if let Some(q) = quote {
+            // aspas só valem se fecharem logo antes de uma vírgula ou do fim
+            let mut j = i + 1;
+            let mut text = String::new();
+            while j < chars.len() {
+                if chars[j] == '\\' && j + 1 < chars.len() && chars[j + 1] == q {
+                    text.push(q);
+                    j += 2;
+                } else if chars[j] == q {
+                    let mut k = j + 1;
+                    while k < chars.len() && chars[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if k == chars.len() || chars[k] == ',' {
+                        quoted = true;
+                        i = k;
+                        break;
+                    }
+                    text.push(q);
+                    j += 1;
+                } else {
+                    text.push(chars[j]);
+                    j += 1;
+                }
+            }
+            if quoted {
+                arg = text;
+            }
+        }
+        if !quoted {
+            while i < chars.len() && chars[i] != ',' {
+                if chars[i] == '\\' && chars.get(i + 1) == Some(&',') {
+                    arg.push(',');
+                    i += 2;
+                } else {
+                    arg.push(chars[i]);
+                    i += 1;
+                }
+            }
+            arg = arg.trim().to_string();
+        }
+        if arg.chars().count() > MAX_SCRIPTLET_ARG_LEN || args.len() >= MAX_SCRIPTLET_ARGS {
+            return None;
+        }
+        args.push(arg);
+        if i >= chars.len() {
+            return Some(args);
+        }
+        i += 1; // a vírgula
+    }
+}
+
+/// Nome do remendo na forma "oficial" e só se o Pluma souber fazê-lo.
+fn normalize_scriptlet(mut args: Vec<String>) -> Option<Vec<String>> {
+    let name = args[0].trim_end_matches(".js");
+    let name = name.strip_prefix("ubo-").unwrap_or(name);
+    let canonical = match name {
+        "set" | "set-constant" => "set-constant",
+        "aopr" | "abort-on-property-read" => "abort-on-property-read",
+        "aopw" | "abort-on-property-write" => "abort-on-property-write",
+        "acs" | "acis" | "abort-current-script" | "abort-current-inline-script" => {
+            "abort-current-script"
+        }
+        "json-prune" => "json-prune",
+        "json-prune-fetch-response" => "json-prune-fetch-response",
+        "json-prune-xhr-response" => "json-prune-xhr-response",
+        "nostif" | "no-setTimeout-if" | "setTimeout-defuser" => "no-setTimeout-if",
+        "nosiif" | "no-setInterval-if" | "setInterval-defuser" => "no-setInterval-if",
+        "aeld" | "prevent-addEventListener" | "addEventListener-defuser" => {
+            "prevent-addEventListener"
+        }
+        "nowebrtc" => "nowebrtc",
+        "ra" | "remove-attr" => "remove-attr",
+        "rc" | "remove-class" => "remove-class",
+        "rmnt" | "remove-node-text" => "remove-node-text",
+        "nowoif" | "no-window-open-if" | "window.open-defuser" => "window.open-defuser",
+        _ => return None,
+    };
+    args[0] = canonical.to_string();
+    Some(args)
+}
+
 #[derive(Default)]
 pub struct Engine {
     block: Index,
@@ -434,6 +538,8 @@ pub struct Engine {
     site_css: HashMap<String, Vec<String>>,
     css_exceptions: HashMap<String, HashSet<String>>,
     global_css_exceptions: HashSet<String>,
+    /// Linhas prontas da tabela de scriptlets: `site<TAB>[...]` ou `site<TAB>![...]` (exceção).
+    scriptlets: BTreeSet<String>,
     ignored: usize,
 }
 
@@ -488,6 +594,12 @@ impl Engine {
     }
 
     fn add_cosmetic(&mut self, domains: &str, marker: &str, selector: &str, generic: bool) {
+        if selector.starts_with("+js(") && matches!(marker, "##" | "#@#") {
+            if !self.add_scriptlet(domains, marker == "#@#", selector) {
+                self.ignored += 1;
+            }
+            return;
+        }
         if !matches!(marker, "##" | "#@#") || !safe_selector(selector) {
             self.ignored += 1;
             return;
@@ -523,6 +635,78 @@ impl Engine {
                 self.generic_css.push(selector.to_string());
             }
         }
+    }
+
+    /// `sites##+js(nome, arg, ...)` e `sites#@#+js(...)`. Devolve `false` se a regra não serve.
+    ///
+    /// Só entram os "remendos" que o Pluma sabe fazer (ver `scriptlets.js`); os outros são
+    /// ignorados. Regras sem site (valem para tudo) e com site "curinga" (`site.*`) também.
+    fn add_scriptlet(&mut self, domains: &str, exception: bool, selector: &str) -> bool {
+        let Some(args) = selector
+            .strip_prefix("+js(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(scriptlet_args)
+        else {
+            return false;
+        };
+        // `#@#+js()` sem nada dentro desliga todos os remendos do site
+        let args = match (args.is_empty(), exception) {
+            (true, true) => args,
+            (true, false) => return false,
+            (false, _) => match normalize_scriptlet(args) {
+                Some(args) => args,
+                None => return false,
+            },
+        };
+        let encoded = format!(
+            "[{}]",
+            args.iter().map(|a| json(a)).collect::<Vec<_>>().join(",")
+        );
+        let mut accepted = false;
+        for domain in domains.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+            let (negated, domain) = match domain.strip_prefix('~') {
+                Some(d) => (true, d),
+                None => (false, domain),
+            };
+            // `~site#@#` ("exceto neste site") não tem equivalente simples: fica de fora
+            if negated && exception {
+                continue;
+            }
+            let valid = !domain.is_empty()
+                && domain.len() <= 253
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            if !valid {
+                continue;
+            }
+            accepted = true;
+            if self.scriptlets.len() < MAX_SCRIPTLET_LINES {
+                // `~site##+js(...)` tira o remendo daquele site (e dos subsites dele)
+                let off = exception || negated;
+                self.scriptlets.insert(format!(
+                    "{}\t{}{encoded}",
+                    domain.to_ascii_lowercase(),
+                    if off { "!" } else { "" }
+                ));
+            }
+        }
+        accepted
+    }
+
+    /// Tabela de remendos para o `scriptlets.js` (uma linha por regra, cada uma entre `\n`).
+    pub fn scriptlet_table(&self) -> String {
+        let mut table = String::with_capacity(self.scriptlets.len() * 80 + 2);
+        for line in &self.scriptlets {
+            table.push('\n');
+            table.push_str(line);
+        }
+        table.push('\n');
+        table
+    }
+
+    pub fn scriptlet_count(&self) -> usize {
+        self.scriptlets.len()
     }
 
     fn page_is_allowed(&self, page: &str) -> bool {
@@ -680,6 +864,101 @@ mod tests {
         e.add_list("##.generico\na.com##.especifico", false);
         let css = e.cosmetic_css("https://a.com/");
         assert!(css.contains(".especifico") && !css.contains(".generico"));
+    }
+
+    fn lines(e: &Engine) -> Vec<String> {
+        e.scriptlet_table()
+            .split('\n')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn scriptlet_rules_are_parsed_and_normalized() {
+        let e = engine(
+            "youtube.com##+js(set, ytInitialPlayerResponse.playerAds, undefined)\n\
+             a.com,b.com##+js(aopr.js, adblock)\n\
+             c.com##+js(acs, document.addEventListener, a\\, b)\n\
+             d.com##+js(rmnt, script, 'texto, com vírgula')\n\
+             e.com##+js(json-prune, a b , , c)",
+        );
+        let all = lines(&e);
+        assert_eq!(
+            all,
+            vec![
+                "a.com\t[\"abort-on-property-read\",\"adblock\"]",
+                "b.com\t[\"abort-on-property-read\",\"adblock\"]",
+                "c.com\t[\"abort-current-script\",\"document.addEventListener\",\"a, b\"]",
+                "d.com\t[\"remove-node-text\",\"script\",\"texto, com vírgula\"]",
+                "e.com\t[\"json-prune\",\"a b\",\"\",\"c\"]",
+                "youtube.com\t[\"set-constant\",\"ytInitialPlayerResponse.playerAds\",\"undefined\"]",
+            ]
+        );
+        assert_eq!(e.scriptlet_count(), 6);
+        assert_eq!(e.ignored_count(), 0);
+        assert_eq!(e.rule_count(), 0);
+    }
+
+    #[test]
+    fn scriptlet_exceptions_and_negated_sites() {
+        let e = engine(
+            "a.com,~sub.a.com##+js(set, x, true)\n\
+             a.com#@#+js(set-constant, y, 1)\n\
+             b.com#@#+js()\n\
+             ~c.com#@#+js(set, z, 1)",
+        );
+        assert_eq!(
+            lines(&e),
+            vec![
+                "a.com\t![\"set-constant\",\"y\",\"1\"]",
+                "a.com\t[\"set-constant\",\"x\",\"true\"]",
+                "b.com\t![]",
+                "sub.a.com\t![\"set-constant\",\"x\",\"true\"]",
+            ]
+        );
+        // `~c.com#@#` não tem equivalente: conta como ignorada
+        assert_eq!(e.ignored_count(), 1);
+    }
+
+    #[test]
+    fn scriptlet_rules_that_cannot_be_used_are_ignored() {
+        let e = engine(
+            "##+js(set, a, 1)\n\
+             sites.*##+js(set, a, 1)\n\
+             a.com##+js(trusted-set-constant, a, 1)\n\
+             a.com##+js(sumir, a)\n\
+             a.com##+js()\n\
+             a.com##+js(set, a, 1\n\
+             a.com##+js(set,,)\n\
+             a.com#?#+js(set, a, 1)",
+        );
+        // só `a.com##+js(set,,)` passa: o nome é conhecido e os argumentos vazios são
+        // decididos pelo próprio remendo, que não faz nada sem propriedade
+        assert_eq!(lines(&e), vec!["a.com\t[\"set-constant\",\"\",\"\"]".to_string()]);
+        assert_eq!(e.ignored_count(), 7);
+    }
+
+    #[test]
+    fn scriptlet_limits_and_duplicates() {
+        let mut list = String::new();
+        for _ in 0..3 {
+            list.push_str("a.com##+js(set, x, 1)\n");
+        }
+        list.push_str(&format!("b.com##+js(set, {}, 1)\n", "x".repeat(1001)));
+        list.push_str("c.com##+js(set, a, b, c, d, e, f, g, h, i, j, k, l, m)\n");
+        let e = engine(&list);
+        assert_eq!(lines(&e).len(), 1);
+        assert_eq!(e.ignored_count(), 2);
+        assert_eq!(Engine::new().scriptlet_table(), "\n");
+    }
+
+    #[test]
+    fn scriptlet_table_is_safe_inside_javascript() {
+        let e = engine("a.com##+js(rmnt, script, </script><!--\u{2028}\"\\)");
+        let table = e.scriptlet_table();
+        assert!(!table.contains('<') && !table.contains('\u{2028}'));
+        assert_eq!(table.matches('\n').count(), 2);
     }
 
     /// O índice nunca pode mudar o resultado: compara com o teste de todas as regras.

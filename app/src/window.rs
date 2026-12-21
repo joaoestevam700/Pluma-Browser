@@ -1,7 +1,8 @@
 //! A janela do Windows: executa os "efeitos" pedidos pelo núcleo.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,11 +12,15 @@ use std::time::{Duration, Instant};
 use pluma_core::adblock::Engine;
 use pluma_core::browser::{Area, Browser, Effect, Id};
 use pluma_core::downloads::DownloadState;
+use pluma_core::import;
+use pluma_core::lists;
 use pluma_core::shield::Shield;
+use pluma_core::text::json;
 use pluma_core::store::Store;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::WindowExtWindows;
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
 use windows::core::HSTRING;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
@@ -26,7 +31,7 @@ use wry::{
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
-use crate::webview2;
+use crate::{dialogs, importer, updater, webview2};
 
 /// Todas as páginas precisam usar os mesmos argumentos. A lista padrão do `wry` também
 /// desliga o SmartScreen (proteção contra golpes); aqui ele fica ligado.
@@ -48,17 +53,38 @@ pub enum UserEvent {
     DownloadProgress(u32, u64, u64),
     /// número do download, novo estado e, se falhou, o motivo ("" quando não se sabe)
     DownloadChanged(u32, DownloadState, &'static str),
+    /// A janela "Salvar como" foi fechada sem escolher: o download não começa.
+    DownloadDeclined(Id),
+    /// aba, posição do resultado atual (começa em 1) e total de resultados da busca
+    FindResult(Id, i32, i32),
+    /// aba e zoom da página em porcentagem
+    Zoom(Id, u32),
+    /// O usuário clicou nesta página (ela ganhou o foco do teclado).
+    PageFocused(Id),
+    /// tipo de origem e o texto de cada arquivo de favoritos encontrado (vazio: nenhum)
+    ImportFiles(String, Vec<String>),
+    /// Terminou uma rodada de atualização das listas de bloqueio. O motor novo vem montado
+    /// (só se algo foi baixado) para a janela apenas trocar o antigo por ele.
+    Lists {
+        engine: Option<Box<Engine>>,
+        downloaded: usize,
+        failed: usize,
+        manual: bool,
+    },
 }
 
 struct Page {
     view: WebView,
     /// Endereço atual, usado pelo bloqueador.
     url: Rc<RefCell<String>>,
+    /// Número do script dos "remendos" registrado nesta página (vazio = nenhum).
+    scriptlets: String,
 }
 
 struct App {
     // A ordem importa: os downloads e as páginas são destruídos antes da janela.
     operations: webview2::Operations,
+    finders: webview2::Finders,
     pages: HashMap<Id, Page>,
     ui: WebView,
     context: WebContext,
@@ -66,8 +92,11 @@ struct App {
     browser: Browser,
     proxy: EventLoopProxy<UserEvent>,
     download_ids: Rc<Cell<u32>>,
+    ask: webview2::Ask,
     clock: Instant,
     redraw: bool,
+    /// Depois do próximo redesenho da barra, o cursor vai para o campo de busca.
+    focus_find: bool,
     unsaved: bool,
     quit: bool,
 }
@@ -158,22 +187,37 @@ fn data_dir() -> PathBuf {
         .join("Pluma")
 }
 
-/// Lista embutida mais os arquivos .txt das pastas "listas".
+/// Lista embutida mais os arquivos .txt das pastas "listas". Os que o próprio Pluma baixou
+/// (na pasta de dados) valem no lugar dos de mesmo nome que vieram junto do programa.
 fn load_engine(data: &Path) -> Engine {
     let mut engine = Engine::new();
     engine.add_list(include_str!("../../listas/basico.txt"), true);
+    let downloaded = data.join("listas");
+    let newer: HashSet<OsString> = std::fs::read_dir(&downloaded)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|file| file.file_name())
+        .collect();
     let beside_exe = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.join("listas")));
-    for dir in beside_exe.into_iter().chain([data.join("listas")]) {
+    let folders = beside_exe
+        .into_iter()
+        .map(|dir| (dir, true))
+        .chain([(downloaded, false)]);
+    for (dir, shipped) in folders {
         let Ok(files) = std::fs::read_dir(dir) else {
             continue;
         };
         for file in files.flatten() {
             let path = file.path();
+            if shipped && newer.contains(&file.file_name()) {
+                continue;
+            }
             if path.extension().is_some_and(|e| e == "txt") {
-                if let Ok(text) = std::fs::read_to_string(path) {
-                    engine.add_list(&text, false);
+                if let Ok(bytes) = std::fs::read(path) {
+                    engine.add_list(&String::from_utf8_lossy(&bytes), false);
                 }
             }
         }
@@ -216,21 +260,55 @@ impl App {
         }
         let ui = builder.build_as_child(&window)?;
         webview2::attach_shortcuts(&ui, proxy.clone())?;
+        let owner = window.hwnd();
+        let ask_download = browser.store.config.ask_download;
+        // downloads guardados da última vez já usam os primeiros números
+        let first_download = browser.download_id_floor();
 
         Ok(App {
             operations: Rc::new(RefCell::new(HashMap::new())),
+            finders: Rc::new(RefCell::new(HashMap::new())),
             pages: HashMap::new(),
             ui,
             context,
             window,
             browser,
             proxy,
-            download_ids: Rc::new(Cell::new(0)),
+            download_ids: Rc::new(Cell::new(first_download)),
+            ask: webview2::Ask {
+                enabled: Rc::new(Cell::new(ask_download)),
+                open: Rc::new(Cell::new(false)),
+                folder: Rc::new(RefCell::new(String::new())),
+                owner,
+            },
             clock: Instant::now(),
             redraw: false,
+            focus_find: false,
             unsaved: false,
             quit: false,
         })
+    }
+
+    /// Baixa as listas de bloqueio em outro fio e depois monta o motor novo lá mesmo, para o
+    /// navegador não travar. A rodada automática espera um pouco, para não competir com a
+    /// abertura das abas.
+    fn update_lists(&self, manual: bool) {
+        let proxy = self.proxy.clone();
+        let data = data_dir();
+        std::thread::spawn(move || {
+            if !manual {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            let curl = updater::curl_path();
+            let outcome = updater::run(&data, manual, curl.as_deref(), &lists::SOURCES);
+            let engine = (outcome.downloaded > 0).then(|| Box::new(load_engine(&data)));
+            let _ = proxy.send_event(UserEvent::Lists {
+                engine,
+                downloaded: outcome.downloaded,
+                failed: outcome.failed,
+                manual,
+            });
+        });
     }
 
     fn now(&self) -> u64 {
@@ -287,6 +365,12 @@ impl App {
             })
             .build_as_child(&self.window)?;
 
+        // Opcional: sem ele só ficam de fora os remendos (anúncios de vídeo e anti-bloqueador).
+        // Precisa estar registrado antes de a página carregar o primeiro endereço.
+        let mut scriptlets = String::new();
+        let script = shield.borrow().scriptlet_script();
+        let _ = webview2::set_scriptlets(&view, script.as_deref(), &mut scriptlets);
+
         webview2::attach_blocker(&view, id, Rc::clone(&url), shield, self.proxy.clone())?;
         webview2::attach_page_events(&view, id, Rc::clone(&url), self.proxy.clone())?;
         webview2::attach_shortcuts(&view, self.proxy.clone())?;
@@ -299,9 +383,20 @@ impl App {
             Rc::clone(&url),
             Rc::clone(&self.download_ids),
             Rc::clone(&self.operations),
+            self.ask.clone(),
             self.proxy.clone(),
         );
-        Ok(Page { view, url })
+        // Também opcionais: sem a busca nativa a janela usa a simples; sem o aviso de zoom,
+        // só deixa de lembrar o zoom que o usuário mudou com a roda do mouse.
+        let _ = webview2::attach_find(&view, id, Rc::clone(&self.finders), self.proxy.clone());
+        let _ = webview2::attach_zoom(&view, id, self.proxy.clone());
+        // Também opcional: sem ele a tela dividida só troca de lado pela lista de abas.
+        let _ = webview2::attach_focus(&view, id, self.proxy.clone());
+        Ok(Page {
+            view,
+            url,
+            scriptlets,
+        })
     }
 
     fn layout(&self) {
@@ -323,8 +418,11 @@ impl App {
             .browser
             .layout(size.width, size.height, self.window.scale_factor());
         place(&self.ui, ui);
+        // uma página (ou duas, na tela dividida); as outras ficam escondidas
+        let panes = page.map(|area| self.browser.panes(area)).unwrap_or_default();
         for (id, p) in &self.pages {
-            place(&p.view, page.filter(|_| *id == self.browser.active));
+            let area = panes.iter().find(|(pane, _)| pane == id).map(|(_, a)| *a);
+            place(&p.view, area);
         }
     }
 
@@ -351,6 +449,7 @@ impl App {
                 }
                 Effect::Destroy(id) => {
                     webview2::forget_tab_downloads(&self.operations, id);
+                    webview2::forget_find(&self.finders, id);
                     self.pages.remove(&id);
                 }
                 Effect::OpenFile(path) => open_file(&path),
@@ -358,9 +457,85 @@ impl App {
                 Effect::CancelDownload(id) => webview2::cancel_download(&self.operations, id),
                 Effect::PauseDownload(id) => webview2::pause_download(&self.operations, id),
                 Effect::ResumeDownload(id) => webview2::resume_download(&self.operations, id),
-                Effect::Show(id) => {
+                Effect::FindStart {
+                    id,
+                    text,
+                    case_sensitive,
+                } => {
+                    let Some(page) = self.pages.get(&id) else {
+                        continue;
+                    };
+                    let native = webview2::start_find(
+                        &page.view,
+                        &self.finders,
+                        id,
+                        &text,
+                        case_sensitive,
+                        &self.proxy,
+                    );
+                    if !native {
+                        // WebView2 antigo: busca simples, sem contador de resultados
+                        let script = format!("window.find({},{},false,true)", json(&text), case_sensitive);
+                        let _ = page.view.evaluate_script(&script);
+                    }
+                }
+                Effect::FindStep { id, forward } => {
+                    let Some(page) = self.pages.get(&id) else {
+                        continue;
+                    };
+                    if !webview2::step_find(&self.finders, id, forward) {
+                        let find = &self.browser.find;
+                        let script = format!(
+                            "window.find({},{},{},true)",
+                            json(&find.text),
+                            find.case_sensitive,
+                            !forward
+                        );
+                        let _ = page.view.evaluate_script(&script);
+                    }
+                }
+                Effect::FindStop(id) => {
+                    if self.finders.borrow().contains_key(&id) {
+                        webview2::stop_find(&self.finders, id);
+                    } else if let Some(page) = self.pages.get(&id) {
+                        let _ = page
+                            .view
+                            .evaluate_script("window.getSelection()&&window.getSelection().removeAllRanges()");
+                    }
+                }
+                Effect::ImportBookmarks(kind) => {
+                    // Em outro fio: a janela "Abrir" e a leitura dos arquivos não travam o navegador.
+                    let proxy = self.proxy.clone();
+                    let owner = self.ask.owner;
+                    std::thread::spawn(move || {
+                        let files = if import::is_html(&kind) == Some(true) {
+                            let filter =
+                                "Favoritos (*.html;*.htm)\0*.html;*.htm\0Todos os arquivos (*.*)\0*.*\0\0";
+                            match dialogs::open_file(owner, "Importar favoritos", filter) {
+                                Some(path) => importer::html_file(&path),
+                                // cancelou a janela: não há o que avisar
+                                None => return,
+                            }
+                        } else {
+                            importer::browser_files(&kind)
+                        };
+                        let _ = proxy.send_event(UserEvent::ImportFiles(kind, files));
+                    });
+                }
+                Effect::UpdateLists => self.update_lists(true),
+                Effect::FocusFind => {
+                    self.focus_find = true;
+                    self.redraw = true;
+                }
+                Effect::SetZoom { id, percent } => {
+                    if let Some(page) = self.pages.get(&id) {
+                        let _ = page.view.zoom(f64::from(percent) / 100.0);
+                    }
+                }
+                Effect::Show(_) => {
+                    let shown = self.browser.visible_tabs();
                     for (other, page) in &self.pages {
-                        let _ = page.view.set_memory_usage_level(if *other == id {
+                        let _ = page.view.set_memory_usage_level(if shown.contains(other) {
                             MemoryUsageLevel::Normal
                         } else {
                             MemoryUsageLevel::Low
@@ -393,6 +568,16 @@ impl App {
                 }
                 Effect::UiScript(script) => {
                     let _ = self.ui.evaluate_script(&script);
+                }
+                Effect::RefreshScriptlets => {
+                    let script = self.browser.shield.borrow().scriptlet_script();
+                    for page in self.pages.values_mut() {
+                        let _ = webview2::set_scriptlets(
+                            &page.view,
+                            script.as_deref(),
+                            &mut page.scriptlets,
+                        );
+                    }
                 }
                 Effect::Cosmetic(id) => {
                     let (Some(page), Some(tab)) = (self.pages.get(&id), self.browser.tab(id))
@@ -431,6 +616,26 @@ impl App {
             UserEvent::DownloadProgress(download, received, total) => {
                 self.browser.download_progress(download, received, total)
             }
+            UserEvent::DownloadDeclined(tab) => self.browser.download_declined(tab),
+            UserEvent::FindResult(id, index, count) => self.browser.find_result(id, index, count),
+            UserEvent::Zoom(id, percent) => self.browser.zoom_changed(id, percent),
+            UserEvent::PageFocused(id) => self.browser.pane_focused(id),
+            UserEvent::ImportFiles(kind, files) => self.browser.import_files(&kind, &files),
+            UserEvent::Lists {
+                engine,
+                downloaded,
+                failed,
+                manual,
+            } => {
+                let rules = match &engine {
+                    Some(engine) => engine.rule_count(),
+                    None => self.browser.shield.borrow().engine.rule_count(),
+                };
+                if let Some(engine) = engine {
+                    self.browser.shield.borrow_mut().engine = *engine;
+                }
+                self.browser.lists_done(downloaded, failed, rules, manual)
+            }
             UserEvent::DownloadChanged(download, state, note) => {
                 if state.finished() {
                     webview2::forget_download(&self.operations, download);
@@ -443,6 +648,7 @@ impl App {
             }
         };
         self.unsaved = true;
+        self.ask.enabled.set(self.browser.store.config.ask_download);
         self.apply(effects);
     }
 
@@ -474,6 +680,10 @@ impl App {
                 None => "Pluma".to_string(),
             };
             self.window.set_title(&title);
+            if std::mem::take(&mut self.focus_find) {
+                let _ = self.ui.focus();
+                let _ = self.ui.evaluate_script("window.Pluma&&Pluma.focusFind()");
+            }
         }
     }
 }
@@ -497,6 +707,9 @@ pub fn run() {
     let address = std::env::args().nth(1);
     let effects = app.browser.start(address.as_deref(), 0);
     app.apply(effects);
+    if app.browser.store.config.auto_lists {
+        app.update_lists(false);
+    }
     let mut next_tick = Instant::now() + TICK;
 
     event_loop.run(move |event, _, control_flow| {
@@ -532,6 +745,7 @@ pub fn run() {
         if app.quit {
             app.browser.save();
             app.operations.borrow_mut().clear();
+            app.finders.borrow_mut().clear();
             app.pages.clear();
             *control_flow = ControlFlow::Exit;
         }
