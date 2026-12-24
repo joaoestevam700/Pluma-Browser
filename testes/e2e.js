@@ -9,12 +9,19 @@ const { chromium } = require('playwright');
 const { spawn } = require('child_process');
 const readline = require('readline');
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
 const assert = require('assert/strict');
 
 const root = path.join(__dirname, '..');
 const shots = process.argv[2];
 
-const sim = spawn(path.join(root, 'core/target/release/sim'), [], { stdio: ['pipe', 'pipe', 'inherit'] });
+// pasta de dados de mentira: o núcleo grava e lê arquivos de verdade nela (extensões, por exemplo)
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pluma-e2e-'));
+const sim = spawn(path.join(root, 'core/target/release/sim'), [], {
+  stdio: ['pipe', 'pipe', 'inherit'],
+  env: { ...process.env, PLUMA_SIM_DIR: dataDir },
+});
 const waiting = [];
 readline.createInterface({ input: sim.stdout }).on('line', line => waiting.shift()(JSON.parse(line)));
 const ask = (...parts) => new Promise(resolve => {
@@ -71,6 +78,11 @@ async function createPage(id) {
   const tab = { page, url: '' };
   tabs.set(id, tab);
   page.on('pageerror', e => errors.push(e.message));
+  // o canal que a parte do Windows dá às páginas (só o "Bloquear elemento" usa)
+  await page.exposeFunction('__plumaPageIpc', body => send('page-message', id, body));
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'ipc', { value: { postMessage: m => window.__plumaPageIpc(m) } });
+  });
   // Janelas abertas pela página (pop-ups) também são respondidas localmente.
   await page.context().route('**/*', route => route.fulfill(fake(route.request().url())));
   await page.route('**/*', async route => {
@@ -118,10 +130,13 @@ async function run(effect) {
     case 'destroy': tabs.delete(effect.id); return tab.page.close();
     case 'show': visible = effect.id; return;
     case 'reload': tab.page.reload().catch(() => {}); return;
+    case 'pick-element': return tab?.page.evaluate(effect.script).catch(() => {});
+    case 'reload-engine': log.actions.push(effect); return;
     case 'cosmetic': if (effect.script && tab) await tab.page.evaluate(effect.script).catch(() => {}); return;
     // a parte do Windows é que abre arquivos e controla o download; aqui só se anota o pedido
     case 'open-file': case 'show-file': case 'cancel-download': case 'pause-download': case 'resume-download':
-    case 'find-start': case 'find-step': case 'find-stop': case 'set-zoom': case 'import-bookmarks': case 'refresh-scriptlets': case 'update-lists':
+    case 'extension-pick-file': case 'extension-archive': case 'extension-download': case 'extension-add': case 'extension-remove': case 'extension-enable': case 'extension-open': case 'extensions-folder':
+    case 'find-start': case 'find-step': case 'find-stop': case 'set-zoom': case 'import-bookmarks': case 'refresh-scriptlets': case 'update-lists': case 'make-default': case 'install-self':
       log.actions.push(effect); return;
     // o campo de busca só existe depois do redesenho da barra (a parte do Windows faz igual)
     case 'focus-find': focusFind = true; return;
@@ -201,6 +216,36 @@ const step = text => console.log('ok -', text);
   await until('estrela', () => ui.locator('#star.on').count().then(n => n === 1));
   step('favoritar');
 
+  // ----- "Bloquear elemento": clicar no que se quer esconder -----
+  assert.equal(await ui.locator('#pick').isDisabled(), false);
+  await page().evaluate(() => window.ipc.postMessage('pluma-pick\tadivinhado\th1'));
+  await page().evaluate(() => window.ipc.postMessage('pluma-pick\t\th1'));
+  assert.equal(state.myFilters, 0, 'uma página sem a senha não cria regras');
+  await ui.click('#pick');
+  await until('seletor ligado', async () => state.picking === true && (await page().locator('pluma-picker').count()) === 1);
+  assert.equal(await ui.locator('#pick.on').count(), 1);
+  const title = await page().locator('h1').boundingBox();
+  await page().mouse.click(title.x + 20, title.y + title.height / 2);
+  assert.equal(await page().evaluate(() => window.ran?.length), 1, 'o clique no seletor não chega à página');
+  await page().keyboard.press('Enter');
+  await until('regra guardada', () => state.myFilters === 1 && state.picking === false);
+  assert.equal(await hidden('h1'), true, 'o título some na hora');
+  await page().evaluate(() => { window.antiga = true; });
+  await ui.click('#reload');
+  await until('regra vale ao recarregar', async () => !(await page().evaluate(() => window.antiga)) && (await hidden('h1')));
+  assert.equal(await hidden('main p'), false, 'o resto da página continua');
+  await ui.click('#settings');
+  await until('regras nas configurações', () => ui.locator('.setting small', { hasText: '1 regra guardada' }).count().then(n => n === 1));
+  await ui.click('#my-filters-clear');
+  assert.equal(state.myFilters, 1, 'apagar tudo pede um segundo clique');
+  await ui.click('#my-filters-undo');
+  await until('regra desfeita', () => state.myFilters === 0 && log.actions.some(a => a.t === 'reload-engine'));
+  await until('configurações sem regras', () => ui.locator('.setting small', { hasText: 'Nenhum ainda' }).count().then(n => n === 1));
+  assert.equal(await ui.locator('#my-filters-undo').isDisabled(), true);
+  await ui.keyboard.press('Escape');
+  await until('painel fechado', () => state.panel === '');
+  step('bloquear elemento: escolher, guardar, valer ao recarregar e desfazer');
+
   await ui.click('#shield');
   await until('escudo desligado', async () => (await ui.textContent('#count')) === 'off');
   await until('anúncio visível', async () => (await page().evaluate(() => window.ran?.length)) === 2 && !(await hidden('.adsbygoogle')));
@@ -269,9 +314,120 @@ const step = text => console.log('ok -', text);
   await ui.click('#update-lists');
   await send('lists-done', 0, 2, 98765, 1);
   await until('falha ao baixar', () => ui.locator('.setting small', { hasText: 'Não consegui baixar as listas agora' }).count().then(n => n === 1));
+  // notificações de sites, economia de memória, navegador padrão e instalação
+  assert.equal(await ui.locator('#block-notifications').isChecked(), true, 'começa bloqueando notificações');
+  await ui.click('#block-notifications');
+  await until('notificações liberadas', () => state.blockNotifications === false);
+  await ui.click('#block-notifications');
+  await until('notificações bloqueadas', () => state.blockNotifications === true);
+  assert.equal(state.lowMemory, false);
+  await ui.click('#low-memory');
+  await until('economia ligada', () => state.lowMemory === true);
+  await ui.click('#low-memory');
+  await until('economia desligada', () => state.lowMemory === false);
+  assert.equal(await ui.locator('#make-default').textContent(), 'Tornar padrão');
+  const defaultCalls = log.actions.filter(a => a.t === 'make-default').length;
+  await ui.click('#make-default');
+  await until('registrando', async () => (await ui.locator('#make-default').isDisabled()) && /Registrando/.test(await ui.textContent('#make-default')));
+  assert.equal(log.actions.filter(a => a.t === 'make-default').length, defaultCalls + 1, 'pede ao Windows para registrar');
+  await send('default-registered', 1);
+  await until('orientação para confirmar', () => ui.locator('.setting small', { hasText: 'Definir como padrão' }).count().then(n => n === 1));
+  assert.equal(await ui.locator('#make-default').isDisabled(), false);
+  await send('default-status', 1);
+  await until('virou o padrão', async () => (await ui.textContent('#make-default')) === 'É o padrão' && (await ui.locator('#make-default').isDisabled()));
+  assert.equal(await ui.locator('.setting small', { hasText: 'Definir como padrão' }).count(), 0);
+  await ui.click('#install-self');
+  assert.equal(log.actions.at(-1).t, 'install-self');
   await ui.keyboard.press('Escape');
   await until('painel fechado', () => state.panel === '');
-  step('configurações, listas de bloqueio e tecla Esc');
+  step('configurações, listas de bloqueio, notificações, navegador padrão, instalar e tecla Esc');
+
+  // link vindo de outro programa (o Pluma é o navegador padrão)
+  const tabsBefore = (await ui.locator('.tab').count());
+  await send('external', 'https://externo.exemplo.com/');
+  await until('aba do link externo', async () => (await ui.locator('.tab').count()) === tabsBefore + 1 || state.url === 'https://externo.exemplo.com/');
+  await until('link externo é a aba ativa', () => state.url === 'https://externo.exemplo.com/');
+  const before2 = await ui.locator('.tab').count();
+  await send('external', 'javascript:alert(1)');
+  assert.equal(await ui.locator('.tab').count(), before2, 'endereço perigoso é ignorado');
+  step('link de outro programa abre em aba; endereço perigoso é ignorado');
+
+  // ----- extensões do Chrome -----
+  const SRC = path.join(dataDir, 'origem', 'meu-tema');
+  fs.mkdirSync(SRC, { recursive: true });
+  fs.writeFileSync(path.join(SRC, 'manifest.json'), JSON.stringify({
+    manifest_version: 3, name: 'Tema <b>escuro</b>', version: '1.2', description: '<img src=x onerror=alert(1)> escurece',
+    options_page: 'opcoes.html', action: { default_popup: 'janela.html' },
+    content_scripts: [{ matches: ['<all_urls>'], js: ['c.js'] }],
+  }));
+  fs.writeFileSync(path.join(SRC, 'c.js'), '1');
+  // o nome da pasta vem do nome da extensão: só letras e números, separados por hífen
+  const DIR = 'tema-b-escuro-b';
+  const extActions = name => log.actions.filter(a => a.t === name);
+  await ui.click('#settings');
+  await until('configurações abertas', () => ui.locator('#extensions').count().then(n => n === 1));
+  assert.equal(await ui.locator('#extensions-panel').count(), 0, 'desligado: sem a lista');
+  assert.equal(await ui.locator('#extensions').isChecked(), false);
+  await ui.click('#extensions');
+  await until('extensões ligadas', () => state.extensions === true && ui.locator('#extensions-panel').count().then(n => n === 1));
+  assert.equal(await ui.locator('#ext-empty').count(), 1);
+  // adicionar um arquivo: o pedido vai para a parte do Windows, que mostra a janela
+  await ui.click('#ext-add-file');
+  assert.equal(extActions('extension-pick-file').length, 1);
+  await send('ext-file', path.join(SRC, 'manifest.json'));
+  await until('extensão na lista', () => ui.locator(`[data-dir="${DIR}"]`).count().then(n => n === 1));
+  assert.equal(extActions('extension-add').at(-1).dir, DIR);
+  // nome e descrição hostis aparecem como texto
+  assert.equal(await ui.locator('[data-dir] img, [data-dir] b').count(), 0);
+  assert.match(await ui.textContent(`[data-dir="${DIR}"]`), /Tema <b>escuro<\/b>/);
+  assert.match(await ui.textContent(`[data-dir="${DIR}"]`), /acessa todos os sites/);
+  assert.match(await ui.textContent('#ext-note'), /Extensão instalada/);
+  assert.ok(fs.existsSync(path.join(dataDir, 'extensoes', DIR, 'c.js')), 'a cópia mora nos dados do Pluma');
+  // ligar e desligar
+  await ui.locator(`[data-dir="${DIR}"] input[type=checkbox]`).uncheck();
+  await until('desligada', () => state.extList[0].on === false);
+  assert.deepEqual(extActions('extension-enable').at(-1), { t: 'extension-enable', dir: DIR, on: false });
+  await ui.locator(`[data-dir="${DIR}"] input[type=checkbox]`).check();
+  await until('ligada', () => state.extList[0].on === true);
+  // opções e janelinha viram um pedido; a parte do Windows devolve o endereço da página
+  await ui.click(`[data-dir="${DIR}"] >> text=Opções`);
+  assert.deepEqual(extActions('extension-open').at(-1), { t: 'extension-open', dir: DIR, page: 'opcoes.html' });
+  await ui.click(`[data-dir="${DIR}"] >> text=Janelinha`);
+  assert.equal(extActions('extension-open').at(-1).page, 'janela.html');
+  const EXT_ID = 'eimadpbcbfnmbkopoojfekhnkhdbieeh';
+  const tabsBeforeExt = await ui.locator('.tab').count();
+  await send('ext-page', 'https://exemplo.com/');
+  assert.equal(await ui.locator('.tab').count(), tabsBeforeExt, 'só páginas de extensão abrem');
+  await send('ext-page', `chrome-extension://${EXT_ID}/opcoes.html`);
+  await until('aba da extensão', () => ui.locator('.tab').count().then(n => n === tabsBeforeExt + 1));
+  await ui.click('#settings');
+  await until('configurações de novo', () => ui.locator('#extensions').count().then(n => n === 1));
+  // loja do Chrome: só link da loja ou o número
+  await ui.fill('#ext-store', 'um site qualquer');
+  await ui.click('#ext-add-store');
+  await until('aviso de link inválido', () => ui.locator('#ext-note', { hasText: 'Não entendi' }).count().then(n => n === 1));
+  assert.equal(extActions('extension-download').length, 0);
+  await ui.fill('#ext-store', `https://chromewebstore.google.com/detail/dark-reader/${EXT_ID}?hl=pt-BR`);
+  await ui.press('#ext-store', 'Enter');
+  await until('baixando', async () => state.extBusy && (await ui.locator('#ext-add-store').isDisabled()) && (await ui.locator('#ext-add-file').isDisabled()));
+  assert.deepEqual(extActions('extension-download').at(-1), { t: 'extension-download', id: EXT_ID });
+  await send('ext-failed', 'A loja do Chrome não entregou essa extensão.');
+  await until('falha mostrada', async () => !state.extBusy && /não entregou/.test(await ui.textContent('#ext-note')) && !(await ui.locator('#ext-add-store').isDisabled()));
+  await ui.click('#ext-folder');
+  assert.equal(extActions('extensions-folder').length, 1);
+  // remover pede um segundo clique
+  await ui.click(`[data-remove="${DIR}"]`);
+  assert.equal(state.extList.length, 1, 'o primeiro clique só pede confirmação');
+  await ui.click(`[data-remove="${DIR}"]`);
+  await until('removida', () => state.extList.length === 0 && ui.locator('#ext-empty').count().then(n => n === 1));
+  assert.deepEqual(extActions('extension-remove').at(-1), { t: 'extension-remove', dir: DIR });
+  assert.ok(!fs.existsSync(path.join(dataDir, 'extensoes', DIR)), 'a pasta foi apagada');
+  // desligar de novo esconde a lista
+  await ui.click('#extensions');
+  await until('extensões desligadas', () => state.extensions === false && ui.locator('#extensions-panel').count().then(n => n === 0));
+  await ui.keyboard.press('Escape');
+  await until('painel fechado', () => state.panel === '');
+  step('extensões: ligar, adicionar, nomes hostis como texto, ligar/desligar, opções, loja do Chrome, remover');
 
   // ----- downloads: a parte do Windows avisa o núcleo, aqui o teste faz esse papel -----
   const FILE = 'C:\\Users\\ana\\Downloads\\relatório.pdf';
@@ -592,4 +748,4 @@ const step = text => console.log('ok -', text);
   console.log(`\nTUDO CERTO. Pedidos bloqueados: ${log.blocked.length}; liberados: ${log.allowed.length}.`);
 })()
   .catch(error => { console.error('FALHOU:', error.message, errors); process.exitCode = 1; })
-  .finally(async () => { await browser?.close(); sim.kill(); });
+  .finally(async () => { await browser?.close(); sim.kill(); fs.rmSync(dataDir, { recursive: true, force: true }); });

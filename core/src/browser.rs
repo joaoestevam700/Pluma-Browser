@@ -8,6 +8,9 @@ use std::rc::Rc;
 
 use crate::downloads::{file_name, Download, DownloadState, Saved};
 use crate::import;
+use crate::extensions;
+use crate::instance;
+use crate::picker;
 use crate::shield::Shield;
 use crate::store::{Entry, Store};
 use crate::text::{html, json};
@@ -141,6 +144,28 @@ pub enum Effect {
     FocusFind,
     /// Baixar de novo as listas de bloqueio agora (pedido do usuário).
     UpdateLists,
+    /// Registrar o Pluma no Windows e abrir a tela onde o usuário o escolhe como padrão.
+    MakeDefault,
+    /// Copiar o Pluma para a pasta de programas, criar os atalhos e fechar esta janela.
+    InstallSelf,
+    /// Abrir a janela para escolher o `manifest.json` (ou um `.crx`/`.zip`) de uma extensão.
+    ExtensionPickFile,
+    /// Abrir um pacote `.crx` ou `.zip` e instalar a extensão que está dentro dele.
+    ExtensionArchive(String),
+    /// Baixar a extensão da loja do Chrome (número de 32 letras) e instalá-la.
+    ExtensionDownload { id: String },
+    /// Pôr a extensão da pasta (nova ou atualizada) no perfil do WebView2.
+    ExtensionAdd(String),
+    ExtensionRemove(String),
+    ExtensionEnable { dir: String, on: bool },
+    /// Abrir uma página da extensão (`page`: caminho dentro dela) numa aba.
+    ExtensionOpen { dir: String, page: String },
+    /// Mostrar a pasta das extensões no Explorador de Arquivos.
+    ExtensionsFolder,
+    /// Rodar o script do "Bloquear elemento" na página.
+    PickElement { id: Id, script: String },
+    /// Refazer o bloqueador do zero (listas + regras do usuário), depois de apagar regras.
+    ReloadEngine,
     SetZoom { id: Id, percent: u32 },
     /// Ler os favoritos de outro navegador (nome de `import::SOURCES`) ou de um arquivo HTML.
     ImportBookmarks(String),
@@ -175,6 +200,16 @@ pub struct Browser {
     pub notice: String,
     /// Baixando as listas de bloqueio a pedido do usuário.
     pub lists_busy: bool,
+    /// 0 = ainda não se sabe, 1 = não é o navegador padrão, 2 = é.
+    pub default_state: u8,
+    pub default_busy: bool,
+    pub default_note: String,
+    /// "Bloquear elemento" em andamento: aba e senha da conversa com a página.
+    pub picking: Option<(Id, String)>,
+    /// Extensões instaladas (lidas da pasta `extensoes`).
+    pub ext_list: Vec<extensions::Info>,
+    pub ext_busy: bool,
+    pub ext_note: String,
     /// Resultado da última atualização das listas (aparece nas configurações).
     pub lists_note: String,
     pub groups: Vec<Group>,
@@ -211,6 +246,8 @@ impl Browser {
         let mut shield = shield;
         shield.enabled = store.config.adblock;
         shield.allowed = store.config.allowed.clone();
+        shield.engine.add_list(&store.my_filters_text(), false);
+        let ext_list = store.dir().map(extensions::scan).unwrap_or_default();
         let downloads: Vec<Download> = store
             .load_downloads()
             .into_iter()
@@ -243,6 +280,13 @@ impl Browser {
             find: Find::new(),
             notice: String::new(),
             lists_busy: false,
+            default_state: 0,
+            default_busy: false,
+            default_note: String::new(),
+            picking: None,
+            ext_list,
+            ext_busy: false,
+            ext_note: String::new(),
             lists_note: String::new(),
             groups: Vec::new(),
             next_group: 1,
@@ -582,6 +626,261 @@ impl Browser {
         }
     }
 
+    /// A parte do Windows leu a escolha do usuário em "Aplicativos padrão".
+    pub fn default_status(&mut self, is_default: bool) -> Vec<Effect> {
+        let state = if is_default { 2 } else { 1 };
+        if self.default_state == state && !(is_default && !self.default_note.is_empty()) {
+            return Vec::new();
+        }
+        self.default_state = state;
+        if is_default {
+            self.default_note.clear();
+        }
+        vec![Effect::Render]
+    }
+
+    /// Terminou o registro no Windows (e a tela de escolha foi aberta, se deu certo).
+    pub fn default_registered(&mut self, ok: bool) -> Vec<Effect> {
+        self.default_busy = false;
+        self.default_note = if ok {
+            "Na tela do Windows que abriu, clique em \"Definir como padrão\" ao lado do Pluma. \
+             O Windows exige essa confirmação."
+                .to_string()
+        } else {
+            "Não consegui registrar o Pluma no Windows.".to_string()
+        };
+        vec![Effect::Render]
+    }
+
+    // ----- extensões -----
+
+    fn rescan_extensions(&mut self) {
+        self.ext_list = self.store.dir().map(extensions::scan).unwrap_or_default();
+        // desligadas de extensões que não existem mais não ficam no arquivo de configuração
+        let known: Vec<&str> = self.ext_list.iter().map(|e| e.dir.as_str()).collect();
+        let before = self.store.config.extensions_off.len();
+        self.store.config.extensions_off.retain(|d| known.contains(&d.as_str()));
+        if self.store.config.extensions_off.len() != before {
+            self.save_config();
+        }
+    }
+
+    /// As extensões a pôr no WebView2 na abertura: pasta, caminho completo e se está ligada.
+    pub fn extension_dirs(&self) -> Vec<(String, String, bool)> {
+        let Some(root) = self.store.dir() else {
+            return Vec::new();
+        };
+        self.ext_list
+            .iter()
+            .map(|e| {
+                let path = extensions::folder(root).join(&e.dir).to_string_lossy().into_owned();
+                (e.dir.clone(), path, !self.store.config.extensions_off.contains(&e.dir))
+            })
+            .collect()
+    }
+
+    /// O usuário escolheu um arquivo na janela "Adicionar extensão".
+    pub fn extension_file_chosen(&mut self, path: &str) -> Vec<Effect> {
+        if !self.store.config.extensions || self.ext_busy {
+            return Vec::new();
+        }
+        let chosen = std::path::Path::new(path);
+        let name = chosen
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name == "manifest.json" {
+            let (Some(folder), Some(root)) = (chosen.parent(), self.store.dir()) else {
+                return Vec::new();
+            };
+            return self.extension_installed(extensions::install_dir(&root.to_path_buf(), folder, None));
+        }
+        if name.ends_with(".crx") || name.ends_with(".zip") {
+            self.ext_busy = true;
+            self.ext_note = "Instalando a extensão…".to_string();
+            return vec![Effect::ExtensionArchive(path.to_string()), Effect::Render];
+        }
+        self.ext_note = "Escolha o arquivo manifest.json da extensão (ou um arquivo .crx ou .zip).".to_string();
+        vec![Effect::Render]
+    }
+
+    /// Terminou a instalação: o nome da pasta nova, ou o motivo de não ter dado certo.
+    pub fn extension_installed(&mut self, result: Result<String, String>) -> Vec<Effect> {
+        self.ext_busy = false;
+        match result {
+            Ok(dir) => {
+                self.rescan_extensions();
+                // reinstalar uma extensão que estava desligada a liga de novo
+                if self.store.config.extensions_off.remove(&dir) {
+                    self.save_config();
+                }
+                let name = self
+                    .ext_list
+                    .iter()
+                    .find(|e| e.dir == dir)
+                    .map_or_else(|| dir.clone(), |e| e.name.clone());
+                self.ext_note = format!("Extensão instalada: {name}. Recarregue as páginas abertas para ela agir nelas.");
+                vec![Effect::ExtensionAdd(dir), Effect::Render]
+            }
+            Err(note) => {
+                self.ext_note = note;
+                vec![Effect::Render]
+            }
+        }
+    }
+
+    /// Abre uma página de uma extensão (opções ou janelinha) numa aba nova.
+    pub fn open_extension_page(&mut self, url: &str, now: u64) -> Vec<Effect> {
+        if !extensions::is_page_url(url) {
+            return Vec::new();
+        }
+        self.window_fullscreen = false;
+        self.open_tab(url, false, now)
+    }
+
+    fn extension_command(&mut self, name: &str, arg: &str) -> Vec<Effect> {
+        let enabled = self.store.config.extensions;
+        let known = |b: &Browser, dir: &str| b.ext_list.iter().find(|e| e.dir == dir).cloned();
+        match name {
+            "extensions" => {
+                self.store.config.extensions = arg == "1";
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "ext-add-file" if enabled && !self.ext_busy => {
+                self.ext_note.clear();
+                vec![Effect::ExtensionPickFile]
+            }
+            "ext-add-store" if enabled && !self.ext_busy => match extensions::store_id(arg) {
+                Some(id) => {
+                    self.ext_busy = true;
+                    self.ext_note = "Baixando a extensão da loja do Chrome…".to_string();
+                    vec![Effect::ExtensionDownload { id }, Effect::Render]
+                }
+                None => {
+                    self.ext_note = "Não entendi. Cole o link da página da extensão na loja do Chrome ou o número de 32 letras dela.".to_string();
+                    vec![Effect::Render]
+                }
+            },
+            "ext-folder" if enabled => vec![Effect::ExtensionsFolder],
+            "ext-enable" if enabled => {
+                let (dir, on) = arg.split_once('\t').unwrap_or((arg, "1"));
+                if known(self, dir).is_none() {
+                    return Vec::new();
+                }
+                let on = on != "0";
+                if on {
+                    self.store.config.extensions_off.remove(dir);
+                } else {
+                    self.store.config.extensions_off.insert(dir.to_string());
+                }
+                self.save_config();
+                vec![Effect::ExtensionEnable { dir: dir.to_string(), on }, Effect::Render]
+            }
+            "ext-remove" if enabled => {
+                let (Some(info), Some(root)) = (known(self, arg), self.store.dir().map(|d| d.to_path_buf())) else {
+                    return Vec::new();
+                };
+                if !extensions::remove(&root, &info.dir) {
+                    self.ext_note = "Não consegui apagar a pasta da extensão.".to_string();
+                    return vec![Effect::Render];
+                }
+                self.rescan_extensions();
+                self.ext_note = format!("Extensão removida: {}.", info.name);
+                vec![Effect::ExtensionRemove(info.dir), Effect::Render]
+            }
+            "ext-open" if enabled => {
+                let (dir, kind) = arg.split_once('\t').unwrap_or((arg, ""));
+                let Some(info) = known(self, dir) else {
+                    return Vec::new();
+                };
+                let page = if kind == "popup" { info.popup } else { info.options };
+                if page.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::ExtensionOpen { dir: info.dir, page }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    // ----- "Bloquear elemento" -----
+
+    /// O botão "Bloquear elemento": põe na página aberta o seletor de elementos.
+    pub fn start_pick(&mut self) -> Vec<Effect> {
+        let Some(tab) = self.tab(self.active) else {
+            return Vec::new();
+        };
+        let web = tab.url.starts_with("http://") || tab.url.starts_with("https://");
+        if !web || !tab.awake {
+            return Vec::new();
+        }
+        let (id, private) = (tab.id, tab.private);
+        let token = picker::new_token();
+        let script = picker::script(&token, private);
+        self.picking = Some((id, token));
+        let mut effects = Vec::new();
+        if self.panel != Panel::Closed {
+            self.panel = Panel::Closed;
+            effects.push(Effect::Layout);
+            effects.push(Effect::Render);
+        }
+        effects.push(Effect::PickElement { id, script });
+        // o teclado (Esc, Enter) precisa estar na página, e não na barra
+        effects.push(Effect::FocusPage(id));
+        effects
+    }
+
+    /// Mensagem que a página mandou (pelo canal do WebView2). Só vale se for do
+    /// "Bloquear elemento" que está em andamento nessa mesma aba, com a senha certa.
+    pub fn page_message(&mut self, id: Id, body: &str) -> Vec<Effect> {
+        let Some((token, selector)) = picker::parse_message(body) else {
+            return Vec::new();
+        };
+        match &self.picking {
+            Some((picking, expected)) if *picking == id && expected == token => {}
+            _ => return Vec::new(),
+        }
+        self.picking = None;
+        let Some(tab) = self.tab(id) else {
+            return Vec::new();
+        };
+        // Aba anônima: o elemento some só dessa página; nada vai para o disco.
+        if selector.is_empty() || tab.private {
+            return Vec::new();
+        }
+        let Some(rule) = picker::rule(&url::host(&tab.url), selector) else {
+            return Vec::new();
+        };
+        if self.store.add_my_filter(rule.clone()) {
+            self.shield.borrow_mut().engine.add_list(&rule, false);
+        }
+        vec![Effect::Render]
+    }
+
+    /// Põe de novo no bloqueador as regras do usuário (depois de ele ter sido refeito).
+    pub fn apply_my_filters(&self) {
+        let rules = self.store.my_filters_text();
+        self.shield.borrow_mut().engine.add_list(&rules, false);
+    }
+
+    /// Link ou página vinda de outro programa (o Pluma é o navegador padrão). Abre numa aba
+    /// nova, ou na aba em branco que já estava aberta.
+    pub fn open_external(&mut self, url: &str, now: u64) -> Vec<Effect> {
+        let url = url.trim();
+        if !instance::acceptable(url) {
+            return Vec::new();
+        }
+        self.window_fullscreen = false;
+        let blank = self
+            .tab(self.active)
+            .is_some_and(|t| t.url.is_empty() && !t.private && t.awake);
+        if blank {
+            return self.navigate(url.to_string());
+        }
+        self.open_tab(url, false, now)
+    }
+
     fn save_config(&mut self) {
         self.store.config_changed = true;
         let mut shield = self.shield.borrow_mut();
@@ -814,6 +1113,40 @@ impl Browser {
                 self.lists_note = "Baixando as listas…".to_string();
                 vec![Effect::UpdateLists, Effect::Render]
             }
+            "notifications" => {
+                self.store.config.block_notifications = arg != "0";
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "low-memory" => {
+                self.store.config.low_memory = arg == "1";
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "make-default" => {
+                if self.default_busy {
+                    return Vec::new();
+                }
+                self.default_busy = true;
+                self.default_note = "Registrando o Pluma no Windows…".to_string();
+                vec![Effect::MakeDefault, Effect::Render]
+            }
+            "install-self" => vec![Effect::InstallSelf],
+            "pick" => self.start_pick(),
+            "extensions" | "ext-add-file" | "ext-add-store" | "ext-folder" | "ext-enable"
+            | "ext-remove" | "ext-open" => self.extension_command(name, arg),
+            "my-filters-undo" | "my-filters-clear" => {
+                if self.store.my_filters.is_empty() {
+                    return Vec::new();
+                }
+                if name == "my-filters-undo" {
+                    self.store.undo_my_filter();
+                } else {
+                    self.store.clear_my_filters();
+                }
+                // as páginas abertas já esconderam o elemento: recarregar a atual mostra a mudança
+                vec![Effect::ReloadEngine, Effect::Reload(self.active), Effect::Render]
+            }
             "ask-download" => {
                 self.store.config.ask_download = arg == "1";
                 self.save_config();
@@ -1016,6 +1349,9 @@ impl Browser {
 
     /// A página principal começou a ir para `url` (clique, redirecionamento, etc).
     pub fn navigating(&mut self, id: Id, url: &str) -> Vec<Effect> {
+        if self.picking.as_ref().is_some_and(|(tab, _)| *tab == id) {
+            self.picking = None;
+        }
         let wanted = self.store.zoom_for(&url::host(url));
         match self.tab_mut(id) {
             Some(t) if is_web(url) => {
@@ -1253,13 +1589,30 @@ impl Browser {
             .iter()
             .map(|g| groups::group_json(g, self.tabs.iter().filter(|t| t.group == g.id).count()))
             .collect();
+        let ext_list: Vec<String> = self
+            .ext_list
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"dir\":{},\"name\":{},\"version\":{},\"desc\":{},\"on\":{},\"options\":{},\"popup\":{},\"all\":{}}}",
+                    json(&e.dir),
+                    json(&e.name),
+                    json(&e.version),
+                    json(&e.description),
+                    !config.extensions_off.contains(&e.dir),
+                    !e.options.is_empty(),
+                    !e.popup.is_empty(),
+                    e.all_sites
+                )
+            })
+            .collect();
         let downloads: Vec<String> = self.downloads.iter().map(download_json).collect();
         let downloading = self.downloads.iter().filter(|d| !d.state.finished()).count();
         format!(
             "{{\"tabs\":[{}],\"active\":{},\"url\":{},\"canBack\":{},\"canForward\":{},\
              \"loading\":{},\"private\":{},\"blocked\":{},\"shieldOn\":{},\"adblock\":{},\
              \"bookmarked\":{},\"panel\":{},\"items\":[{}],\"search\":{},\"engines\":[{}],\
-             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{},\"askDownload\":{},\"find\":{{\"open\":{},\"text\":{},\"case\":{},\"index\":{},\"count\":{}}},\"zoom\":{},\"notice\":{},\"autoLists\":{},\"listsBusy\":{},\"listsNote\":{},\"groups\":[{}],\"context\":{},\"vertical\":{},\"split\":[{}]}}",
+             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{},\"askDownload\":{},\"find\":{{\"open\":{},\"text\":{},\"case\":{},\"index\":{},\"count\":{}}},\"zoom\":{},\"notice\":{},\"autoLists\":{},\"listsBusy\":{},\"listsNote\":{},\"groups\":[{}],\"context\":{},\"vertical\":{},\"split\":[{}],\"blockNotifications\":{},\"lowMemory\":{},\"defaultState\":{},\"defaultBusy\":{},\"defaultNote\":{},\"myFilters\":{},\"picking\":{},\"extensions\":{},\"extBusy\":{},\"extNote\":{},\"extList\":[{}]}}",
             tabs.join(","),
             self.active,
             json(url),
@@ -1295,6 +1648,17 @@ impl Browser {
             self.context.json(),
             config.vertical_tabs,
             self.split.map_or(String::new(), |(l, r)| format!("{l},{r}")),
+            config.block_notifications,
+            config.low_memory,
+            self.default_state,
+            self.default_busy,
+            json(&self.default_note),
+            self.store.my_filters.len(),
+            self.picking.is_some(),
+            config.extensions,
+            self.ext_busy,
+            json(&self.ext_note),
+            ext_list.join(","),
         )
     }
 
@@ -2142,5 +2506,445 @@ mod tests {
             b.download_started(i, 1, "https://x/", &format!("C:\\D\\{i}"), 1);
         }
         assert_eq!(b.downloads.len(), 105);
+    }
+    #[test]
+    fn links_from_other_programs_open_in_a_tab() {
+        let mut b = started();
+        let blank = b.active;
+        // aba em branco é aproveitada
+        let fx = b.open_external("https://exemplo.com/a", 5);
+        assert!(fx.contains(&Effect::Load { id: blank, url: "https://exemplo.com/a".into() }));
+        assert_eq!(b.tabs.len(), 1);
+        // com uma página aberta, vai para uma aba nova e ativa
+        let fx = b.open_external("https://outro.com/", 6);
+        assert_eq!(b.tabs.len(), 2);
+        assert!(matches!(fx.first(), Some(Effect::Create { private: false, .. })));
+        assert_eq!(b.tab(b.active).unwrap().url, "https://outro.com/");
+        // página salva no computador também
+        b.open_external("file:///C:/a/b.html", 7);
+        assert_eq!(b.tab(b.active).unwrap().url, "file:///C:/a/b.html");
+        // o que não é link da web é recusado, sem mudar nada
+        let tabs = b.tabs.len();
+        for bad in ["", "javascript:alert(1)", "data:text/html,oi", "about:blank", "gato fofo"] {
+            assert!(b.open_external(bad, 8).is_empty(), "{bad}");
+        }
+        assert_eq!(b.tabs.len(), tabs);
+        // com a tela cheia da janela ligada, o link aparece
+        b.window_fullscreen = true;
+        b.open_external("https://x.com/", 9);
+        assert!(!b.window_fullscreen);
+        // aba anônima em branco não é reaproveitada
+        let mut c = started();
+        c.command("private", 1);
+        let private = c.active;
+        c.open_external("https://x.com/", 2);
+        assert_ne!(c.active, private);
+        assert!(!c.tab(c.active).unwrap().private);
+    }
+
+    #[test]
+    fn default_browser_button_and_status() {
+        let mut b = started();
+        assert!(b.state_json().contains("\"defaultState\":0"));
+        let fx = b.command("make-default", 1);
+        assert!(fx.contains(&Effect::MakeDefault));
+        assert!(b.state_json().contains("\"defaultBusy\":true"));
+        assert!(b.command("make-default", 2).is_empty(), "não repete enquanto registra");
+        b.default_registered(true);
+        let json = b.state_json();
+        assert!(json.contains("\"defaultBusy\":false") && json.contains("Definir como padrão"));
+        assert!(!b.default_status(false).is_empty());
+        assert!(b.state_json().contains("\"defaultState\":1"));
+        assert!(b.default_status(false).is_empty(), "sem novidade, sem redesenho");
+        // quando o Windows confirma, o aviso some
+        assert!(!b.default_status(true).is_empty());
+        let json = b.state_json();
+        assert!(json.contains("\"defaultState\":2") && json.contains("\"defaultNote\":\"\""));
+        b.default_registered(false);
+        assert!(b.state_json().contains("Não consegui registrar"));
+    }
+
+    #[test]
+    fn notification_and_memory_settings_are_saved() {
+        let mut b = started();
+        assert!(b.store.config.block_notifications, "notificações de sites começam bloqueadas");
+        assert!(!b.store.config.low_memory);
+        let json = b.state_json();
+        assert!(json.contains("\"blockNotifications\":true") && json.contains("\"lowMemory\":false"));
+        b.command("notifications\t0", 1);
+        b.command("low-memory\t1", 2);
+        let json = b.state_json();
+        assert!(json.contains("\"blockNotifications\":false") && json.contains("\"lowMemory\":true"));
+        let saved = b.store.config.serialize();
+        let again = crate::store::Config::parse(&saved);
+        assert!(!again.block_notifications && again.low_memory);
+        // arquivo antigo, sem as chaves novas: vale o padrão
+        let old = crate::store::Config::parse("busca=google\n");
+        assert!(old.block_notifications && !old.low_memory);
+        assert_eq!(b.command("install-self", 3), vec![Effect::InstallSelf]);
+    }
+
+    // ----- "Bloquear elemento" -----
+
+    /// Abre o endereço na aba ativa e liga o "Bloquear elemento". Devolve a senha da conversa.
+    fn start_picking(b: &mut Browser, url: &str) -> String {
+        let id = b.active;
+        b.navigating(id, url);
+        b.loaded(id);
+        let fx = b.command("pick", 5);
+        assert!(
+            fx.iter().any(|e| matches!(e, Effect::PickElement { id: i, .. } if *i == id)),
+            "{fx:?}"
+        );
+        b.picking.clone().expect("em andamento").1
+    }
+
+    #[test]
+    fn picked_element_becomes_a_rule_for_that_site() {
+        let mut b = started();
+        let id = b.active;
+        let token = start_picking(&mut b, "https://www.jornal.com.br/materia/1");
+        let Some(Effect::PickElement { script, .. }) = b.command("pick", 6).into_iter().next() else {
+            panic!("segundo clique também liga");
+        };
+        // o botão apertado de novo troca a senha: a antiga deixa de valer
+        let token2 = b.picking.clone().unwrap().1;
+        assert_ne!(token, token2);
+        assert!(script.contains(&token2) && !script.contains("__TOKEN__"));
+        assert!(b.state_json().contains("\"picking\":true"));
+        let good = format!("pluma-pick\t{token2}\t#banner");
+        // quem não tem a senha, ou fala da aba errada, ou manda lixo, não consegue nada
+        for bad in [
+            format!("pluma-pick\t{token}\t#banner"),
+            "pluma-pick\t\t#banner".to_string(),
+            format!("pluma-pick\t{token2}"),
+            format!("navigate\t{token2}\t#banner"),
+            "lixo".to_string(),
+        ] {
+            assert!(b.page_message(id, &bad).is_empty(), "{bad:?}");
+        }
+        assert!(b.page_message(id + 7, &good).is_empty(), "aba errada");
+        assert!(b.picking.is_some(), "tentativas erradas não cancelam");
+        assert!(b.store.my_filters.is_empty());
+        // a resposta certa vira regra, vale logo no site (com e sem www) e só nele
+        assert!(b.page_message(id, &good).contains(&Effect::Render));
+        assert_eq!(b.store.my_filters, vec!["jornal.com.br###banner".to_string()]);
+        assert!(b.store.my_filters_changed);
+        assert!(b.picking.is_none());
+        let on = |b: &Browser, url: &str| b.shield.borrow().cosmetic_script(url).unwrap_or_default();
+        assert!(on(&b, "https://www.jornal.com.br/outra").contains("#banner"));
+        assert!(on(&b, "https://jornal.com.br/").contains("#banner"));
+        assert!(!on(&b, "https://outro.com/").contains("#banner"));
+        let json = b.state_json();
+        assert!(json.contains("\"myFilters\":1") && json.contains("\"picking\":false"));
+        // a mesma senha não serve duas vezes
+        assert!(b.page_message(id, &good).is_empty());
+        assert_eq!(b.store.my_filters.len(), 1);
+    }
+
+    #[test]
+    fn element_rules_survive_a_restart_and_bad_lines_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("pluma-regras-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shield = || Shield::new(Engine::new());
+        let mut b = Browser::new(Store::load(dir.clone()), shield());
+        b.start(None, 0);
+        let id = b.active;
+        let token = start_picking(&mut b, "https://filmes.example/ver");
+        b.page_message(id, &format!("pluma-pick\t{token}\tdiv.propaganda > span:nth-of-type(2)"));
+        b.save();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("meus-filtros.txt")).unwrap(),
+            "filmes.example##div.propaganda > span:nth-of-type(2)\n"
+        );
+        let again = Browser::new(Store::load(dir.clone()), shield());
+        assert_eq!(again.store.my_filters.len(), 1);
+        assert!(again
+            .shield
+            .borrow()
+            .cosmetic_script("https://filmes.example/outra")
+            .unwrap()
+            .contains("div.propaganda"));
+        // linhas que o Pluma não escreveria (editadas à mão, estragadas) são ignoradas
+        std::fs::write(
+            dir.join("meus-filtros.txt"),
+            "a.com###x\n||anuncios.com^\n\nb.com##div{color:red}\na.com###x\nc.com##body\n  d.com##.ok \n e.com##.bom\n",
+        )
+        .unwrap();
+        let loaded = Store::load(dir.clone());
+        assert_eq!(
+            loaded.my_filters,
+            vec!["a.com###x".to_string(), "d.com##.ok".to_string(), "e.com##.bom".to_string()],
+            "espaços nas pontas não atrapalham; o resto é descartado"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_tabs_never_save_element_rules() {
+        let mut b = started();
+        b.command("private", 1);
+        let id = b.active;
+        let token = start_picking(&mut b, "https://segredo.example/");
+        let fx = b.command("pick", 7);
+        let Some(Effect::PickElement { script, .. }) = fx.into_iter().next() else {
+            panic!()
+        };
+        assert!(script.trim_end().ends_with(", true);"), "a barra avisa que é aba anônima");
+        let token = b.picking.clone().map_or(token, |p| p.1);
+        assert!(b.page_message(id, &format!("pluma-pick\t{token}\t#x")).is_empty());
+        assert!(b.store.my_filters.is_empty() && !b.store.my_filters_changed);
+        assert!(b.picking.is_none());
+        let css = b.shield.borrow().cosmetic_script("https://segredo.example/").unwrap_or_default();
+        assert!(!css.contains("#x"));
+    }
+
+    #[test]
+    fn element_picker_only_starts_on_web_pages_and_closes_panels() {
+        let mut b = started();
+        assert!(b.command("pick", 1).is_empty(), "aba nova não tem o que escolher");
+        assert!(b.picking.is_none());
+        let id = b.active;
+        b.navigating(id, "https://exemplo.com/");
+        b.loaded(id);
+        b.command("panel\tsettings", 2);
+        assert_eq!(b.panel, Panel::Settings);
+        let fx = b.command("pick", 3);
+        assert_eq!(b.panel, Panel::Closed);
+        assert!(fx.contains(&Effect::Layout) && fx.contains(&Effect::Render));
+        assert!(fx.iter().any(|e| matches!(e, Effect::PickElement { .. })));
+        assert_eq!(fx.last(), Some(&Effect::FocusPage(id)));
+        // arquivo local não tem site para guardar a regra
+        let mut c = started();
+        let id = c.active;
+        c.navigating(id, "file:///C:/a/b.html");
+        assert!(c.command("pick", 1).is_empty());
+    }
+
+    #[test]
+    fn cancelling_or_leaving_the_page_ends_the_element_picker() {
+        let mut b = started();
+        let id = b.active;
+        let token = start_picking(&mut b, "https://exemplo.com/");
+        assert!(b.page_message(id, &format!("pluma-pick\t{token}\t")).is_empty());
+        assert!(b.picking.is_none() && b.store.my_filters.is_empty());
+        // sair da página também encerra
+        let token = start_picking(&mut b, "https://exemplo.com/");
+        b.navigating(id, "https://outro.com/");
+        assert!(b.picking.is_none());
+        assert!(b.page_message(id, &format!("pluma-pick\t{token}\t#x")).is_empty());
+        assert!(b.store.my_filters.is_empty());
+        // seletor que o Pluma não aceita gasta a senha, mas não vira regra
+        for bad in ["body", "div{display:block}", "*", "a;b"] {
+            let token = start_picking(&mut b, "https://exemplo.com/");
+            b.page_message(id, &format!("pluma-pick\t{token}\t{bad}"));
+            assert!(b.store.my_filters.is_empty(), "{bad}");
+            assert!(b.picking.is_none());
+        }
+        // mensagem enorme é jogada fora sem nem olhar (e não encerra o que está em andamento)
+        let token = start_picking(&mut b, "https://exemplo.com/");
+        let huge = format!("pluma-pick\t{token}\t{}", "x".repeat(500));
+        assert!(b.page_message(id, &huge).is_empty());
+        assert!(b.picking.is_some() && b.store.my_filters.is_empty());
+    }
+
+    #[test]
+    fn element_rules_can_be_undone_and_cleared() {
+        let mut b = started();
+        let id = b.active;
+        assert!(b.command("my-filters-undo", 1).is_empty(), "sem regras não há o que desfazer");
+        for (i, sel) in ["#um", "#dois", "#tres"].iter().enumerate() {
+            let token = start_picking(&mut b, "https://exemplo.com/");
+            b.page_message(id, &format!("pluma-pick\t{token}\t{sel}"));
+            assert_eq!(b.store.my_filters.len(), i + 1);
+        }
+        let fx = b.command("my-filters-undo", 9);
+        assert_eq!(fx, vec![Effect::ReloadEngine, Effect::Reload(id), Effect::Render]);
+        assert_eq!(
+            b.store.my_filters,
+            vec!["exemplo.com###um".to_string(), "exemplo.com###dois".to_string()]
+        );
+        // quem refaz o bloqueador devolve as regras que sobraram
+        b.shield.borrow_mut().engine = Engine::new();
+        b.apply_my_filters();
+        let css = b.shield.borrow().cosmetic_script("https://exemplo.com/").unwrap();
+        assert!(css.contains("#dois") && !css.contains("#tres"));
+        let fx = b.command("my-filters-clear", 10);
+        assert_eq!(fx, vec![Effect::ReloadEngine, Effect::Reload(id), Effect::Render]);
+        assert!(b.store.my_filters.is_empty() && b.store.my_filters_changed);
+        assert!(b.command("my-filters-clear", 11).is_empty());
+        assert!(b.state_json().contains("\"myFilters\":0"));
+    }
+
+    #[test]
+    fn element_rules_have_a_limit_and_no_duplicates() {
+        let mut store = Store::in_memory();
+        for i in 0..crate::picker::MAX_RULES + 5 {
+            store.add_my_filter(format!("site.com##.a{i}"));
+        }
+        assert_eq!(store.my_filters.len(), crate::picker::MAX_RULES);
+        assert!(!store.add_my_filter("site.com##.a0".into()), "repetida");
+        assert!(!store.add_my_filter("site.com##body".into()), "inválida");
+        assert_eq!(store.undo_my_filter().as_deref(), Some("site.com##.a499"));
+        assert!(store.add_my_filter("site.com##.nova".into()));
+    }
+
+    // ----- extensões -----
+
+    const EXT_MANIFEST: &str = r#"{"manifest_version":3,"name":"Tema escuro","version":"1.0",
+        "options_page":"opcoes.html","action":{"default_popup":"janela.html"},
+        "content_scripts":[{"matches":["<all_urls>"],"js":["c.js"]}]}"#;
+
+    fn ext_browser(name: &str) -> (Browser, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pluma-ext-b-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = Browser::new(Store::load(dir.clone()), Shield::new(Engine::new()));
+        b.start(None, 0);
+        (b, dir)
+    }
+
+    fn unpacked(base: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("manifest.json"), EXT_MANIFEST).unwrap();
+        std::fs::write(folder.join("c.js"), "1").unwrap();
+        folder
+    }
+
+    #[test]
+    fn extensions_are_off_until_the_user_turns_them_on() {
+        let (mut b, dir) = ext_browser("desligado");
+        // uma extensão que já estava na pasta não pode ser mexida com o recurso desligado
+        let source = unpacked(&dir.join("origem"), "tema");
+        extensions::install_dir(&dir, &source, Some("tema-escuro")).unwrap();
+        b.ext_list = extensions::scan(&dir);
+        assert!(!b.store.config.extensions);
+        let json = b.state_json();
+        assert!(json.contains("\"extensions\":false"));
+        // desligado, nada do que mexe em extensões faz efeito
+        for cmd in ["ext-add-file", "ext-add-store\teimadpbcbfnmbkopoojfekhnkhdbieeh", "ext-folder", "ext-remove\tx", "ext-enable\tx\t0", "ext-open\tx\toptions"] {
+            assert!(b.command(cmd, 1).is_empty(), "{cmd}");
+        }
+        assert!(b.extension_file_chosen("C:\\x\\manifest.json").is_empty());
+        assert!(dir.join("extensoes/tema-escuro/manifest.json").is_file(), "nada foi apagado");
+        assert!(b.store.config.extensions_off.is_empty());
+        b.command("extensions\t1", 2);
+        assert!(b.store.config.extensions);
+        assert!(b.state_json().contains("\"extensions\":true"));
+        b.save();
+        let again = crate::store::Config::parse(&std::fs::read_to_string(dir.join("config.txt")).unwrap());
+        assert!(again.extensions);
+        assert!(!crate::store::Config::parse("busca=google\n").extensions, "arquivo antigo: desligado");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extension_from_a_folder_is_copied_listed_toggled_and_removed() {
+        let (mut b, dir) = ext_browser("pasta");
+        b.command("extensions\t1", 1);
+        assert_eq!(b.command("ext-add-file", 2), vec![Effect::ExtensionPickFile]);
+        let outside = std::env::temp_dir().join(format!("pluma-ext-fora-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        let source = unpacked(&outside, "meu-tema");
+        let manifest = source.join("manifest.json");
+        let fx = b.extension_file_chosen(&manifest.to_string_lossy());
+        assert_eq!(fx, vec![Effect::ExtensionAdd("tema-escuro".into()), Effect::Render]);
+        assert!(b.ext_note.contains("Tema escuro"));
+        assert_eq!(b.ext_list.len(), 1);
+        // a cópia mora nos dados do Pluma: apagar a original não faz diferença
+        std::fs::remove_dir_all(&outside).unwrap();
+        assert!(dir.join("extensoes/tema-escuro/c.js").is_file());
+        let listed = b.extension_dirs();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].0.as_str(), listed[0].2), ("tema-escuro", true));
+        assert!(listed[0].1.ends_with("tema-escuro") && listed[0].1.contains("extensoes"));
+        let json = b.state_json();
+        assert!(json.contains("\"name\":\"Tema escuro\"") && json.contains("\"all\":true") && json.contains("\"options\":true") && json.contains("\"popup\":true"));
+        // desligar e ligar
+        let fx = b.command("ext-enable\ttema-escuro\t0", 3);
+        assert_eq!(fx, vec![Effect::ExtensionEnable { dir: "tema-escuro".into(), on: false }, Effect::Render]);
+        assert!(b.store.config.extensions_off.contains("tema-escuro"));
+        assert!(b.state_json().contains("\"on\":false"));
+        assert!(!b.extension_dirs()[0].2);
+        assert!(b.command("ext-enable\tnao-existe\t0", 4).is_empty());
+        assert!(b.command("ext-enable\t../x\t0", 4).is_empty());
+        b.command("ext-enable\ttema-escuro\t1", 5);
+        assert!(b.store.config.extensions_off.is_empty());
+        // páginas da extensão
+        let fx = b.command("ext-open\ttema-escuro\toptions", 6);
+        assert_eq!(fx, vec![Effect::ExtensionOpen { dir: "tema-escuro".into(), page: "opcoes.html".into() }]);
+        let fx = b.command("ext-open\ttema-escuro\tpopup", 6);
+        assert_eq!(fx, vec![Effect::ExtensionOpen { dir: "tema-escuro".into(), page: "janela.html".into() }]);
+        assert!(b.command("ext-open\tnao-existe\toptions", 6).is_empty());
+        // reinstalar uma extensão desligada a liga de novo
+        b.command("ext-enable\ttema-escuro\t0", 7);
+        let source = unpacked(&outside, "outra-copia");
+        let fx = b.extension_file_chosen(&source.join("manifest.json").to_string_lossy());
+        assert_eq!(fx[0], Effect::ExtensionAdd("tema-escuro-2".into()));
+        assert_eq!(b.ext_list.len(), 2);
+        // remover apaga a pasta e avisa o WebView2
+        let fx = b.command("ext-remove\ttema-escuro", 8);
+        assert_eq!(fx, vec![Effect::ExtensionRemove("tema-escuro".into()), Effect::Render]);
+        assert!(!dir.join("extensoes/tema-escuro").exists());
+        assert_eq!(b.ext_list.len(), 1);
+        assert!(b.store.config.extensions_off.is_empty(), "o liga/desliga da removida não fica para trás");
+        assert!(b.command("ext-remove\ttema-escuro", 9).is_empty());
+        assert!(b.command("ext-remove\t../..", 9).is_empty());
+        // depois de reiniciar, a lista volta do disco
+        b.save();
+        let again = Browser::new(Store::load(dir.clone()), Shield::new(Engine::new()));
+        assert_eq!(again.ext_list.len(), 1);
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extension_files_and_store_links_are_checked_before_anything_runs() {
+        let (mut b, dir) = ext_browser("arquivos");
+        b.command("extensions\t1", 1);
+        // outros arquivos são recusados com uma explicação
+        let fx = b.extension_file_chosen("C:\\Users\\ana\\Downloads\\foto.png");
+        assert_eq!(fx, vec![Effect::Render]);
+        assert!(b.ext_note.contains("manifest.json"));
+        // pasta sem extensão de verdade
+        let empty = std::env::temp_dir().join(format!("pluma-ext-vazia-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join("manifest.json"), "{}").unwrap();
+        let fx = b.extension_file_chosen(&empty.join("manifest.json").to_string_lossy());
+        assert_eq!(fx, vec![Effect::Render]);
+        assert!(b.ext_note.contains("manifest.json") && b.ext_list.is_empty());
+        let _ = std::fs::remove_dir_all(&empty);
+        // pacote: quem abre é a parte do Windows
+        let fx = b.extension_file_chosen("C:\\x\\tema.CRX");
+        assert_eq!(fx, vec![Effect::ExtensionArchive("C:\\x\\tema.CRX".into()), Effect::Render]);
+        assert!(b.ext_busy && b.state_json().contains("\"extBusy\":true"));
+        assert!(b.command("ext-add-file", 2).is_empty(), "uma instalação por vez");
+        assert!(b.extension_file_chosen("C:\\x\\outro.zip").is_empty());
+        let fx = b.extension_installed(Err("O pacote está estragado.".into()));
+        assert_eq!(fx, vec![Effect::Render]);
+        assert!(!b.ext_busy && b.ext_note == "O pacote está estragado.");
+        // loja do Chrome: só link da loja ou o número de 32 letras
+        let id = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
+        let fx = b.command(&format!("ext-add-store\thttps://chromewebstore.google.com/detail/dark-reader/{id}"), 3);
+        assert_eq!(fx, vec![Effect::ExtensionDownload { id: id.into() }, Effect::Render]);
+        assert!(b.ext_busy);
+        b.extension_installed(Err("x".into()));
+        for bad in ["", "dark reader", "https://evil.example/eimadpbcbfnmbkopoojfekhnkhdbieeh", "javascript:alert(1)"] {
+            let fx = b.command(&format!("ext-add-store\t{bad}"), 4);
+            assert_eq!(fx, vec![Effect::Render], "{bad}");
+            assert!(b.ext_note.starts_with("Não entendi") && !b.ext_busy);
+        }
+        // páginas de extensão só abrem com número e caminho de verdade
+        let tabs = b.tabs.len();
+        assert!(b.open_extension_page("https://exemplo.com/", 5).is_empty());
+        assert!(b.open_extension_page("chrome-extension://curto/a.html", 5).is_empty());
+        assert!(b.open_extension_page(&format!("chrome-extension://{id}/../x"), 5).is_empty());
+        assert_eq!(b.tabs.len(), tabs);
+        let url = format!("chrome-extension://{id}/opcoes.html");
+        let fx = b.open_extension_page(&url, 6);
+        assert!(fx.contains(&Effect::Load { id: b.active, url: url.clone() }));
+        assert_eq!(b.tab(b.active).unwrap().url, url);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

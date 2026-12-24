@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 use pluma_core::adblock::Engine;
 use pluma_core::browser::{Area, Browser, Effect, Id};
 use pluma_core::downloads::DownloadState;
+use pluma_core::browser::Panel;
 use pluma_core::import;
+use pluma_core::instance::{self, Role};
 use pluma_core::lists;
+use pluma_core::picker;
 use pluma_core::shield::Shield;
 use pluma_core::text::json;
 use pluma_core::store::Store;
@@ -23,7 +26,9 @@ use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::WindowExtWindows;
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
 use windows::core::HSTRING;
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, MB_ICONERROR, MB_OK,
+};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::Request;
 use wry::{
@@ -31,11 +36,19 @@ use wry::{
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
-use crate::{dialogs, importer, updater, webview2};
+use crate::{dialogs, extensions, importer, system, updater, webview2};
 
 /// Todas as páginas precisam usar os mesmos argumentos. A lista padrão do `wry` também
 /// desliga o SmartScreen (proteção contra golpes); aqui ele fica ligado.
 const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
+/// Com a opção "Economia de memória": páginas do mesmo site dividem um processo e as páginas
+/// já vistas não ficam guardadas na memória para o botão Voltar.
+const LOW_MEMORY_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache --process-per-site";
+
+fn browser_args(low_memory: bool) -> String {
+    (if low_memory { LOW_MEMORY_ARGS } else { BROWSER_ARGS }).to_string()
+}
 const TICK: Duration = Duration::from_secs(10);
 
 pub enum UserEvent {
@@ -71,6 +84,24 @@ pub enum UserEvent {
         failed: usize,
         manual: bool,
     },
+    /// Outro programa pediu um link ou uma página (o Pluma é o navegador padrão). Vazio: só
+    /// trazer a janela para a frente.
+    External(String),
+    /// O Windows diz se o Pluma é o navegador escolhido para links.
+    DefaultStatus(bool),
+    /// Terminou o registro do Pluma no Windows (`true` = deu certo).
+    DefaultRegistered(bool),
+    /// Mensagem do "Bloquear elemento" vinda de uma página (já filtrada: só as que começam
+    /// com o prefixo do seletor chegam até aqui).
+    PagePick(Id, String),
+    /// O bloqueador foi remontado do zero em outro fio (depois de apagar regras do usuário).
+    Engine(Box<Engine>),
+    /// O usuário escolheu um arquivo na janela "Adicionar extensão".
+    ExtensionFile(String),
+    /// Terminou de instalar uma extensão: o nome da pasta nova ou o motivo da falha.
+    ExtensionInstalled(std::result::Result<String, String>),
+    /// Endereço de uma página de extensão para abrir numa aba.
+    ExtensionPage(String),
 }
 
 struct Page {
@@ -82,7 +113,8 @@ struct Page {
 }
 
 struct App {
-    // A ordem importa: os downloads e as páginas são destruídos antes da janela.
+    // A ordem importa: as extensões, os downloads e as páginas são destruídos antes da janela.
+    installed: webview2::Installed,
     operations: webview2::Operations,
     finders: webview2::Finders,
     pages: HashMap<Id, Page>,
@@ -93,6 +125,17 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     download_ids: Rc<Cell<u32>>,
     ask: webview2::Ask,
+    /// Recusar pedidos de notificação dos sites (cópia da configuração, lida pelas páginas).
+    block_notifications: Rc<Cell<bool>>,
+    /// Argumentos do WebView2: iguais para a barra e para todas as páginas.
+    args: String,
+    /// As extensões estavam ligadas quando o Pluma abriu (o ambiente do WebView2 nasce assim e
+    /// todas as páginas precisam usar o mesmo valor; mudar na configuração vale na próxima abertura).
+    extensions_on: bool,
+    /// Última vez que se perguntou ao Windows se o Pluma é o navegador padrão.
+    default_checked: Instant,
+    /// Atende os links de outras cópias; some da lista ao fechar.
+    server: Option<instance::Server>,
     clock: Instant,
     redraw: bool,
     /// Depois do próximo redesenho da barra, o cursor vai para o campo de busca.
@@ -244,8 +287,11 @@ impl App {
         let size = window.inner_size();
         let (ui_area, _) = browser.layout(size.width, size.height, window.scale_factor());
         let ipc = proxy.clone();
+        let args = browser_args(browser.store.config.low_memory);
+        let extensions_on = browser.store.config.extensions;
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_additional_browser_args(BROWSER_ARGS)
+            .with_additional_browser_args(args.clone())
+            .with_browser_extensions_enabled(extensions_on)
             .with_browser_accelerator_keys(false)
             .with_default_context_menus(false)
             // a barra nunca pode sair dela mesma: só ela manda comandos ao navegador
@@ -260,12 +306,21 @@ impl App {
         }
         let ui = builder.build_as_child(&window)?;
         webview2::attach_shortcuts(&ui, proxy.clone())?;
+        // Opcional: se falhar, as extensões só deixam de agir. O perfil é o mesmo das páginas.
+        let installed: webview2::Installed = Rc::new(RefCell::new(HashMap::new()));
+        if extensions_on {
+            for (dir, path, on) in browser.extension_dirs() {
+                let _ = webview2::add_extension(&ui, &installed, &dir, Path::new(&path), on);
+            }
+        }
         let owner = window.hwnd();
         let ask_download = browser.store.config.ask_download;
+        let block_notifications = Rc::new(Cell::new(browser.store.config.block_notifications));
         // downloads guardados da última vez já usam os primeiros números
         let first_download = browser.download_id_floor();
 
         Ok(App {
+            installed,
             operations: Rc::new(RefCell::new(HashMap::new())),
             finders: Rc::new(RefCell::new(HashMap::new())),
             pages: HashMap::new(),
@@ -281,6 +336,11 @@ impl App {
                 folder: Rc::new(RefCell::new(String::new())),
                 owner,
             },
+            block_notifications,
+            args,
+            extensions_on,
+            default_checked: Instant::now(),
+            server: None,
             clock: Instant::now(),
             redraw: false,
             focus_find: false,
@@ -325,10 +385,12 @@ impl App {
         let on_load = self.proxy.clone();
         let on_title = self.proxy.clone();
         let on_popup = self.proxy.clone();
+        let on_pick = self.proxy.clone();
 
         // A página nasce vazia; o endereço só é carregado depois que o bloqueador está ligado.
         let view = WebViewBuilder::new_with_web_context(&mut self.context)
-            .with_additional_browser_args(BROWSER_ARGS)
+            .with_additional_browser_args(self.args.clone())
+            .with_browser_extensions_enabled(self.extensions_on)
             .with_incognito(private)
             .with_visible(false)
             .with_focused(false)
@@ -347,6 +409,15 @@ impl App {
             })
             .with_document_title_changed_handler(move |title| {
                 let _ = on_title.send_event(UserEvent::Title(id, title));
+            })
+            // Único canal que o site tem com o navegador: só o "Bloquear elemento" o usa. Tudo
+            // que não começa com o prefixo dele (ou é grande demais) é jogado fora aqui mesmo;
+            // o núcleo ainda confere a senha, a aba e o seletor.
+            .with_ipc_handler(move |request: Request<String>| {
+                let body = request.into_body();
+                if picker::is_candidate(&body) {
+                    let _ = on_pick.send_event(UserEvent::PagePick(id, body));
+                }
             })
             .with_new_window_req_handler(move |target, features| {
                 let page = popup_url.borrow();
@@ -390,6 +461,8 @@ impl App {
         // só deixa de lembrar o zoom que o usuário mudou com a roda do mouse.
         let _ = webview2::attach_find(&view, id, Rc::clone(&self.finders), self.proxy.clone());
         let _ = webview2::attach_zoom(&view, id, self.proxy.clone());
+        // Também opcional: sem ele os pedidos de notificação dos sites voltam a mostrar a pergunta.
+        let _ = webview2::attach_permissions(&view, Rc::clone(&self.block_notifications));
         // Também opcional: sem ele a tela dividida só troca de lado pela lista de abas.
         let _ = webview2::attach_focus(&view, id, self.proxy.clone());
         Ok(Page {
@@ -523,6 +596,75 @@ impl App {
                     });
                 }
                 Effect::UpdateLists => self.update_lists(true),
+                Effect::ExtensionPickFile => {
+                    // Em outro fio: a janela "Abrir" não trava o navegador.
+                    let proxy = self.proxy.clone();
+                    let owner = self.ask.owner;
+                    std::thread::spawn(move || {
+                        let filter = "Extensão (manifest.json, .crx, .zip)\0manifest.json;*.crx;*.zip\0Todos os arquivos (*.*)\0*.*\0\0";
+                        // cancelou a janela: não há o que avisar
+                        if let Some(path) = dialogs::open_file(owner, "Adicionar extensão", filter) {
+                            let _ = proxy.send_event(UserEvent::ExtensionFile(path));
+                        }
+                    });
+                }
+                Effect::ExtensionArchive(path) => {
+                    let proxy = self.proxy.clone();
+                    let data = data_dir();
+                    std::thread::spawn(move || {
+                        let tar = extensions::tar_path();
+                        let result = extensions::install_archive(&data, Path::new(&path), tar.as_deref(), None);
+                        let _ = proxy.send_event(UserEvent::ExtensionInstalled(result));
+                    });
+                }
+                Effect::ExtensionDownload { id } => {
+                    let proxy = self.proxy.clone();
+                    let data = data_dir();
+                    std::thread::spawn(move || {
+                        let (curl, tar) = (updater::curl_path(), extensions::tar_path());
+                        let result = extensions::download_store(&data, &id, curl.as_deref(), tar.as_deref());
+                        let _ = proxy.send_event(UserEvent::ExtensionInstalled(result));
+                    });
+                }
+                Effect::ExtensionAdd(dir) => {
+                    if self.extensions_on {
+                        let path = pluma_core::extensions::folder(&data_dir()).join(&dir);
+                        let on = !self.browser.store.config.extensions_off.contains(&dir);
+                        let _ = webview2::add_extension(&self.ui, &self.installed, &dir, &path, on);
+                    }
+                }
+                Effect::ExtensionRemove(dir) => webview2::remove_extension(&self.installed, &dir),
+                Effect::ExtensionEnable { dir, on } => {
+                    webview2::enable_extension(&self.installed, &dir, on);
+                }
+                Effect::ExtensionOpen { dir, page } => {
+                    let event = match webview2::extension_page(&self.installed, &dir, &page) {
+                        Some(url) => UserEvent::ExtensionPage(url),
+                        None => UserEvent::ExtensionInstalled(Err(
+                            "A extensão ainda não está pronta (ou o Pluma foi aberto com as extensões desligadas). Reinicie o Pluma e tente de novo.".to_string(),
+                        )),
+                    };
+                    let _ = self.proxy.send_event(event);
+                }
+                Effect::ExtensionsFolder => {
+                    let folder = pluma_core::extensions::folder(&data_dir());
+                    let _ = std::fs::create_dir_all(&folder);
+                    system::show_folder(&folder);
+                }
+                Effect::PickElement { id, script } => {
+                    if let Some(page) = self.pages.get(&id) {
+                        let _ = page.view.evaluate_script(&script);
+                    }
+                }
+                Effect::ReloadEngine => {
+                    // montar o motor (centenas de milhares de regras) não pode travar a janela
+                    let proxy = self.proxy.clone();
+                    let data = data_dir();
+                    std::thread::spawn(move || {
+                        let engine = Box::new(load_engine(&data));
+                        let _ = proxy.send_event(UserEvent::Engine(engine));
+                    });
+                }
                 Effect::FocusFind => {
                     self.focus_find = true;
                     self.redraw = true;
@@ -589,6 +731,26 @@ impl App {
                         let _ = page.view.evaluate_script(&script);
                     }
                 }
+                Effect::MakeDefault => {
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let ok = std::env::current_exe().is_ok_and(|exe| system::register(&exe));
+                        if ok {
+                            system::open_default_apps();
+                        }
+                        let _ = proxy.send_event(UserEvent::DefaultRegistered(ok));
+                        let _ = proxy.send_event(UserEvent::DefaultStatus(system::is_default()));
+                    });
+                }
+                Effect::InstallSelf => {
+                    let started = std::env::current_exe().is_ok_and(|exe| system::install_self(&exe));
+                    if started {
+                        // o instalador precisa do programa fechado para copiá-lo
+                        self.quit = true;
+                    } else {
+                        error_box("Não consegui abrir o instalador.");
+                    }
+                }
                 Effect::Layout => self.layout(),
                 Effect::Render => self.redraw = true,
                 Effect::Quit => self.quit = true,
@@ -620,20 +782,34 @@ impl App {
             UserEvent::FindResult(id, index, count) => self.browser.find_result(id, index, count),
             UserEvent::Zoom(id, percent) => self.browser.zoom_changed(id, percent),
             UserEvent::PageFocused(id) => self.browser.pane_focused(id),
+            UserEvent::External(url) => {
+                self.bring_to_front();
+                self.browser.open_external(&url, now)
+            }
+            UserEvent::DefaultStatus(is_default) => self.browser.default_status(is_default),
+            UserEvent::DefaultRegistered(ok) => self.browser.default_registered(ok),
             UserEvent::ImportFiles(kind, files) => self.browser.import_files(&kind, &files),
+            UserEvent::PagePick(id, body) => self.browser.page_message(id, &body),
+            UserEvent::ExtensionFile(path) => self.browser.extension_file_chosen(&path),
+            UserEvent::ExtensionInstalled(result) => self.browser.extension_installed(result),
+            UserEvent::ExtensionPage(url) => self.browser.open_extension_page(&url, now),
+            UserEvent::Engine(engine) => {
+                self.browser.shield.borrow_mut().engine = *engine;
+                self.browser.apply_my_filters();
+                Vec::new()
+            }
             UserEvent::Lists {
                 engine,
                 downloaded,
                 failed,
                 manual,
             } => {
-                let rules = match &engine {
-                    Some(engine) => engine.rule_count(),
-                    None => self.browser.shield.borrow().engine.rule_count(),
-                };
                 if let Some(engine) = engine {
                     self.browser.shield.borrow_mut().engine = *engine;
+                    // as regras do "Bloquear elemento" não vêm das listas: voltam por cima
+                    self.browser.apply_my_filters();
                 }
+                let rules = self.browser.shield.borrow().engine.rule_count();
                 self.browser.lists_done(downloaded, failed, rules, manual)
             }
             UserEvent::DownloadChanged(download, state, note) => {
@@ -649,7 +825,39 @@ impl App {
         };
         self.unsaved = true;
         self.ask.enabled.set(self.browser.store.config.ask_download);
+        self.block_notifications
+            .set(self.browser.store.config.block_notifications);
         self.apply(effects);
+    }
+
+    /// Traz a janela para a frente (outra cópia do Pluma pediu um link).
+    fn bring_to_front(&self) {
+        if self.window.is_minimized() {
+            self.window.set_minimized(false);
+        }
+        self.window.set_visible(true);
+        self.window.set_focus();
+    }
+
+    /// Pergunta ao Windows (em outro fio) se o Pluma é o navegador padrão. `heal`: refaz o
+    /// registro se for, para o caminho do programa continuar certo depois de uma atualização.
+    fn check_default(&mut self, heal: bool) {
+        if !heal && self.default_checked.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.default_checked = Instant::now();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let is_default = system::is_default();
+            if is_default && heal {
+                if let Ok(exe) = std::env::current_exe() {
+                    if system::is_installed_copy(&exe) {
+                        let _ = system::register(&exe);
+                    }
+                }
+            }
+            let _ = proxy.send_event(UserEvent::DefaultStatus(is_default));
+        });
     }
 
     fn tick(&mut self) {
@@ -693,7 +901,26 @@ pub fn run() {
         error_box(&format!("O Pluma encontrou um erro e vai fechar.\n\n{info}"));
     }));
 
+    // Uma janela só: se o Pluma já está aberto, entrega a ele o link e fecha esta cópia.
+    let address = std::env::args()
+        .nth(1)
+        .map(|arg| pluma_core::url::from_launch_argument(&arg));
+    let _ = std::fs::create_dir_all(data_dir());
+    let server = match instance::start(&data_dir(), address.as_deref().unwrap_or(""), || unsafe {
+        // quem acabou de ser chamado pelo usuário pode passar o direito de ir para a frente
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }) {
+        Role::Forwarded => return,
+        Role::Primary(server) => server,
+    };
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    // Já atende as outras cópias enquanto a janela ainda abre: os pedidos esperam na fila do
+    // programa e são tratados assim que a janela estiver pronta.
+    let notify = event_loop.create_proxy();
+    server.serve(move |url| {
+        let _ = notify.send_event(UserEvent::External(url));
+    });
     let mut app = match App::new(&event_loop) {
         Ok(app) => app,
         Err(error) => {
@@ -704,9 +931,10 @@ pub fn run() {
         }
     };
 
-    let address = std::env::args().nth(1);
+    app.server = Some(server);
     let effects = app.browser.start(address.as_deref(), 0);
     app.apply(effects);
+    app.check_default(true);
     if app.browser.store.config.auto_lists {
         app.update_lists(false);
     }
@@ -729,6 +957,11 @@ pub fn run() {
                     if let Some(page) = app.pages.get(&app.browser.active) {
                         let _ = page.view.focus();
                     }
+                    // de volta da tela "Aplicativos padrão" do Windows (ou com as configurações
+                    // abertas): confere a escolha do usuário
+                    if app.browser.panel == Panel::Settings || !app.browser.default_note.is_empty() {
+                        app.check_default(false);
+                    }
                 }
                 _ => {}
             },
@@ -744,6 +977,9 @@ pub fn run() {
         }
         if app.quit {
             app.browser.save();
+            if let Some(server) = app.server.take() {
+                server.forget();
+            }
             app.operations.borrow_mut().clear();
             app.finders.borrow_mut().clear();
             app.pages.clear();

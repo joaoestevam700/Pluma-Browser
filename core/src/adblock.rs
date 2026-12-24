@@ -391,7 +391,7 @@ fn parse_network(line: &str) -> Option<(bool, Rule)> {
     ))
 }
 
-fn safe_selector(selector: &str) -> bool {
+pub(crate) fn safe_selector(selector: &str) -> bool {
     const UNSUPPORTED: [&str; 12] = [
         "{",
         "}",

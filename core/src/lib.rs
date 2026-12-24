@@ -4,10 +4,14 @@
 
 pub mod adblock;
 pub mod browser;
+pub mod defaults;
 pub mod downloads;
+pub mod extensions;
 pub mod import;
+pub mod instance;
 pub mod jsonread;
 pub mod lists;
+pub mod picker;
 pub mod shield;
 pub mod shortcuts;
 pub mod store;

@@ -3,22 +3,26 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use pluma_core::adblock;
 use pluma_core::browser::Id;
 use pluma_core::downloads::{dialog_filter, file_name, folder, free_path, DownloadState};
+use pluma_core::extensions;
 use pluma_core::shield::Shield;
 use pluma_core::shortcuts;
 use tao::event_loop::EventLoopProxy;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
+    BrowserExtensionRemoveCompletedHandler, ProfileAddBrowserExtensionCompletedHandler,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
     ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
     FindActiveMatchIndexChangedEventHandler, FocusChangedEventHandler, FindMatchCountChangedEventHandler,
-    FindStartCompletedHandler, HistoryChangedEventHandler, StateChangedEventHandler,
+    FindStartCompletedHandler, HistoryChangedEventHandler, PermissionRequestedEventHandler,
+    StateChangedEventHandler,
     WebResourceRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PWSTR};
@@ -559,6 +563,28 @@ pub fn attach_focus(view: &WebView, id: Id, proxy: EventLoopProxy<UserEvent>) ->
     }
 }
 
+/// Recusa sozinho os pedidos de notificação dos sites enquanto `block_notifications` estiver
+/// ligado. Os outros pedidos (câmera, microfone, localização...) seguem com a pergunta normal
+/// do WebView2. A chave é lida a cada pedido, então ligar e desligar vale na hora.
+pub fn attach_permissions(view: &WebView, block_notifications: Rc<Cell<bool>>) -> Result<()> {
+    let core = view.webview();
+    unsafe {
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+            args.PermissionKind(&mut kind)?;
+            if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS && block_notifications.get() {
+                args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        core.add_PermissionRequested(&handler, &mut token)
+    }
+}
+
 /// Liga o salvamento de senhas e o preenchimento de formulários.
 pub fn enable_autofill(view: &WebView) -> Result<()> {
     unsafe {
@@ -566,6 +592,81 @@ pub fn enable_autofill(view: &WebView) -> Result<()> {
         settings.SetIsPasswordAutosaveEnabled(true)?;
         settings.SetIsGeneralAutofillEnabled(true)
     }
+}
+
+/// As extensões que o WebView2 já aceitou nesta abertura, pela pasta delas. Servem para ligar,
+/// desligar, remover e descobrir o número da extensão (que muda a página de opções).
+pub type Installed = Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>;
+
+fn profile_of(view: &WebView) -> Result<ICoreWebView2Profile7> {
+    unsafe {
+        view.webview()
+            .cast::<ICoreWebView2_13>()?
+            .Profile()?
+            .cast::<ICoreWebView2Profile7>()
+    }
+}
+
+/// Põe a extensão da pasta no perfil do WebView2 (a pasta precisa ser uma extensão
+/// descompactada) e já aplica se ela está ligada ou desligada. Só funciona se o ambiente foi
+/// criado com as extensões ligadas; senão o Windows recusa e a extensão simplesmente não age.
+pub fn add_extension(
+    view: &WebView,
+    installed: &Installed,
+    dir: &str,
+    path: &Path,
+    on: bool,
+) -> Result<()> {
+    let profile = profile_of(view)?;
+    let installed = Rc::clone(installed);
+    let dir = dir.to_string();
+    let path = HSTRING::from(path);
+    unsafe {
+        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+            move |result, extension| {
+                if result.is_ok() {
+                    if let Some(extension) = extension {
+                        let done = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
+                        let _ = extension.Enable(on, &done);
+                        installed.borrow_mut().insert(dir, extension);
+                    }
+                }
+                Ok(())
+            },
+        ));
+        profile.AddBrowserExtension(&path, &handler)
+    }
+}
+
+/// Liga ou desliga uma extensão que já foi aceita.
+pub fn enable_extension(installed: &Installed, dir: &str, on: bool) {
+    let Some(extension) = installed.borrow().get(dir).cloned() else {
+        return;
+    };
+    unsafe {
+        let done = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
+        let _ = extension.Enable(on, &done);
+    }
+}
+
+/// Tira a extensão do perfil do WebView2.
+pub fn remove_extension(installed: &Installed, dir: &str) {
+    let Some(extension) = installed.borrow_mut().remove(dir) else {
+        return;
+    };
+    unsafe {
+        let done = BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(())));
+        let _ = extension.Remove(&done);
+    }
+}
+
+/// Endereço de uma página de dentro da extensão (opções ou janelinha), se o WebView2 já a
+/// aceitou e o número que ele deu serve.
+pub fn extension_page(installed: &Installed, dir: &str, page: &str) -> Option<String> {
+    let extension = installed.borrow().get(dir).cloned()?;
+    let mut id = PWSTR::null();
+    unsafe { extension.Id(&mut id).ok()? };
+    extensions::page_url(&take_pwstr(id), page)
 }
 
 /// Troca o script dos "remendos" (anúncios de vídeo, avisos de anti-bloqueador), que o WebView2

@@ -4,7 +4,11 @@
 #[cfg(windows)]
 mod dialogs;
 #[cfg(windows)]
+mod extensions;
+#[cfg(windows)]
 mod importer;
+#[cfg(windows)]
+mod system;
 #[cfg(windows)]
 mod updater;
 #[cfg(windows)]

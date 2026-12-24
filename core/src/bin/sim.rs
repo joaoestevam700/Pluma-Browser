@@ -76,6 +76,32 @@ fn effect_json(browser: &Browser, effect: &Effect) -> String {
         }
         Effect::FocusFind => "{\"t\":\"focus-find\"}".into(),
         Effect::UpdateLists => "{\"t\":\"update-lists\"}".into(),
+        Effect::MakeDefault => "{\"t\":\"make-default\"}".into(),
+        Effect::InstallSelf => "{\"t\":\"install-self\"}".into(),
+        Effect::PickElement { id, script } => {
+            format!("{{\"t\":\"pick-element\",\"id\":{id},\"script\":{}}}", json(script))
+        }
+        Effect::ReloadEngine => "{\"t\":\"reload-engine\"}".into(),
+        Effect::ExtensionPickFile => "{\"t\":\"extension-pick-file\"}".into(),
+        Effect::ExtensionArchive(path) => {
+            format!("{{\"t\":\"extension-archive\",\"path\":{}}}", json(path))
+        }
+        Effect::ExtensionDownload { id } => {
+            format!("{{\"t\":\"extension-download\",\"id\":{}}}", json(id))
+        }
+        Effect::ExtensionAdd(dir) => format!("{{\"t\":\"extension-add\",\"dir\":{}}}", json(dir)),
+        Effect::ExtensionRemove(dir) => {
+            format!("{{\"t\":\"extension-remove\",\"dir\":{}}}", json(dir))
+        }
+        Effect::ExtensionEnable { dir, on } => {
+            format!("{{\"t\":\"extension-enable\",\"dir\":{},\"on\":{on}}}", json(dir))
+        }
+        Effect::ExtensionOpen { dir, page } => format!(
+            "{{\"t\":\"extension-open\",\"dir\":{},\"page\":{}}}",
+            json(dir),
+            json(page)
+        ),
+        Effect::ExtensionsFolder => "{\"t\":\"extensions-folder\"}".into(),
         Effect::SetZoom { id, percent } => {
             format!("{{\"t\":\"set-zoom\",\"id\":{id},\"percent\":{percent}}}")
         }
@@ -141,7 +167,12 @@ fn main() {
     }
     let mut engine = Engine::new();
     engine.add_list(include_str!("../../../listas/basico.txt"), true);
-    let mut browser = Browser::new(Store::in_memory(), Shield::new(engine));
+    // PLUMA_SIM_DIR: pasta de dados de verdade (para testar o que grava em disco)
+    let store = match std::env::var_os("PLUMA_SIM_DIR") {
+        Some(dir) => Store::load(dir.into()),
+        None => Store::in_memory(),
+    };
+    let mut browser = Browser::new(store, Shield::new(engine));
     let mut now = 0;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -209,6 +240,21 @@ fn main() {
                 let all: Vec<&str> = line.split('\t').collect();
                 let number = |i: usize| all.get(i).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
                 browser.lists_done(number(1), number(2), number(3), number(4) == 1)
+            }
+            // external <endereço>   default-status <1/0>   default-registered <1/0>
+            // ext-file <caminho>   ext-installed <pasta>   ext-failed <motivo>   ext-page <endereço>
+            // page-message <aba> <mensagem>   (o "Bloquear elemento" respondendo)
+            "external" => browser.open_external(part(1), now),
+            "default-status" => browser.default_status(part(1) == "1"),
+            "default-registered" => browser.default_registered(part(1) == "1"),
+            "ext-file" => browser.extension_file_chosen(part(1)),
+            "ext-installed" => browser.extension_installed(Ok(part(1).to_string())),
+            "ext-failed" => browser.extension_installed(Err(part(1).to_string())),
+            "ext-page" => browser.open_extension_page(part(1), now),
+            // page-message <aba> <texto da página, com os próprios tabs>
+            "page-message" => {
+                let body = line.splitn(3, '\t').nth(2).unwrap_or("");
+                browser.page_message(part(1).parse().unwrap_or(0), body)
             }
             "dl-declined" => browser.download_declined(part(1).parse().unwrap_or(0)),
             "window" => browser.new_window(id, part(1), now),

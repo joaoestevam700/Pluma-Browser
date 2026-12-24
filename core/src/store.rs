@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::downloads::{parse_saved, serialize_saved, Saved};
 use crate::text::one_line;
@@ -31,6 +31,15 @@ pub struct Config {
     pub auto_lists: bool,
     /// Abas numa coluna à esquerda, em vez de em cima.
     pub vertical_tabs: bool,
+    /// Recusar sozinho os pedidos de sites para enviar notificações (a fonte de boa parte dos
+    /// anúncios "falsos" e dos golpes de "clique em Permitir").
+    pub block_notifications: bool,
+    /// Argumentos que fazem o motor das páginas gastar menos memória (vale na próxima abertura).
+    pub low_memory: bool,
+    /// Carregar extensões do Chrome (vale na próxima abertura).
+    pub extensions: bool,
+    /// Pastas (dentro de `extensoes`) das extensões que o usuário deixou desligadas.
+    pub extensions_off: BTreeSet<String>,
 }
 
 impl Default for Config {
@@ -44,6 +53,10 @@ impl Default for Config {
             ask_download: false,
             auto_lists: true,
             vertical_tabs: false,
+            block_notifications: true,
+            low_memory: false,
+            extensions: false,
+            extensions_off: BTreeSet::new(),
         }
     }
 }
@@ -64,6 +77,16 @@ impl Config {
                 "perguntar_download" => c.ask_download = value == "1",
                 "atualizar_listas" => c.auto_lists = value != "0",
                 "abas_verticais" => c.vertical_tabs = value == "1",
+                "bloquear_notificacoes" => c.block_notifications = value != "0",
+                "economia_memoria" => c.low_memory = value == "1",
+                "extensoes" => c.extensions = value == "1",
+                "extensoes_desligadas" => {
+                    c.extensions_off = value
+                        .split(',')
+                        .filter(|s| crate::extensions::valid_dir_name(s))
+                        .map(str::to_string)
+                        .collect()
+                }
                 "permitidos" => {
                     c.allowed = value
                         .split(',')
@@ -79,8 +102,9 @@ impl Config {
 
     pub fn serialize(&self) -> String {
         let allowed: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
+        let off: Vec<&str> = self.extensions_off.iter().map(String::as_str).collect();
         format!(
-            "busca={}\nbloqueador={}\nrestaurar_sessao={}\ndormir_minutos={}\nperguntar_download={}\natualizar_listas={}\nabas_verticais={}\npermitidos={}\n",
+            "busca={}\nbloqueador={}\nrestaurar_sessao={}\ndormir_minutos={}\nperguntar_download={}\natualizar_listas={}\nabas_verticais={}\nbloquear_notificacoes={}\neconomia_memoria={}\npermitidos={}\nextensoes={}\nextensoes_desligadas={}\n",
             self.search,
             u8::from(self.adblock),
             u8::from(self.restore),
@@ -88,7 +112,11 @@ impl Config {
             u8::from(self.ask_download),
             u8::from(self.auto_lists),
             u8::from(self.vertical_tabs),
-            allowed.join(",")
+            u8::from(self.block_notifications),
+            u8::from(self.low_memory),
+            allowed.join(","),
+            u8::from(self.extensions),
+            off.join(",")
         )
     }
 }
@@ -121,10 +149,13 @@ pub struct Store {
     pub history: Vec<Entry>,
     /// Zoom de cada site, em porcentagem (só os que não são 100).
     pub zoom: BTreeMap<String, u32>,
+    /// Regras feitas pelo "Bloquear elemento" (`site##seletor`), da mais antiga para a mais nova.
+    pub my_filters: Vec<String>,
     pub config_changed: bool,
     pub bookmarks_changed: bool,
     pub history_changed: bool,
     pub zoom_changed: bool,
+    pub my_filters_changed: bool,
 }
 
 fn parse_zoom(text: &str) -> BTreeMap<String, u32> {
@@ -142,6 +173,20 @@ fn serialize_zoom(zoom: &BTreeMap<String, u32>) -> String {
     zoom.iter().map(|(h, p)| format!("{}\t{p}\n", one_line(h))).collect()
 }
 
+/// Só entram linhas que o próprio Pluma teria escrito: o arquivo vai para o bloqueador.
+fn parse_my_filters(text: &str) -> Vec<String> {
+    let mut rules: Vec<String> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if crate::picker::valid_rule(line)
+            && rules.len() < crate::picker::MAX_RULES
+            && !rules.iter().any(|r| r == line)
+        {
+            rules.push(line.to_string());
+        }
+    }
+    rules
+}
+
 impl Store {
     /// Sem disco, para testes.
     pub fn in_memory() -> Store {
@@ -155,9 +200,15 @@ impl Store {
             bookmarks: parse_entries(&read("favoritos.tsv")),
             history: parse_entries(&read("historico.tsv")),
             zoom: parse_zoom(&read("zoom.tsv")),
+            my_filters: parse_my_filters(&read("meus-filtros.txt")),
             dir: Some(dir),
             ..Store::default()
         }
+    }
+
+    /// A pasta de dados (`None` nos testes sem disco).
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     /// Grava em um arquivo temporário e renomeia, para nunca deixar um arquivo pela metade.
@@ -169,6 +220,38 @@ impl Store {
         let temp = dir.join(format!("{name}.tmp"));
         fs::write(&temp, content)?;
         fs::rename(&temp, dir.join(name))
+    }
+
+    /// As regras do "Bloquear elemento", uma por linha (também é o formato do arquivo).
+    pub fn my_filters_text(&self) -> String {
+        self.my_filters.iter().map(|r| format!("{r}\n")).collect()
+    }
+
+    /// `true` se a regra é nova e coube.
+    pub fn add_my_filter(&mut self, rule: String) -> bool {
+        if self.my_filters.len() >= crate::picker::MAX_RULES
+            || !crate::picker::valid_rule(&rule)
+            || self.my_filters.contains(&rule)
+        {
+            return false;
+        }
+        self.my_filters.push(rule);
+        self.my_filters_changed = true;
+        true
+    }
+
+    /// Tira a última regra criada e devolve qual era.
+    pub fn undo_my_filter(&mut self) -> Option<String> {
+        let rule = self.my_filters.pop()?;
+        self.my_filters_changed = true;
+        Some(rule)
+    }
+
+    pub fn clear_my_filters(&mut self) {
+        if !self.my_filters.is_empty() {
+            self.my_filters.clear();
+            self.my_filters_changed = true;
+        }
     }
 
     /// Salva só o que mudou. Falha de disco não derruba o navegador.
@@ -185,6 +268,13 @@ impl Store {
         }
         if self.zoom_changed && self.write("zoom.tsv", &serialize_zoom(&self.zoom)).is_ok() {
             self.zoom_changed = false;
+        }
+        if self.my_filters_changed
+            && self
+                .write("meus-filtros.txt", &self.my_filters_text())
+                .is_ok()
+        {
+            self.my_filters_changed = false;
         }
         if self.history_changed
             && self

@@ -60,6 +60,12 @@ h1{flex:1;font:600 22px "Segoe UI Variable Display","Segoe UI",system-ui,sans-se
 .empty{color:var(--muted);padding:24px 0}
 .setting{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:13px 0;border-bottom:1px solid var(--line)}
 .setting small{display:block;color:var(--muted)}
+.setting .btns{display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end}
+.extensions{margin:0 0 6px;padding:2px 0 8px 14px;border-left:3px solid var(--line)}
+.extensions .note{margin:10px 0;color:var(--muted);font-size:13px}
+.extensions .add{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:12px 0}
+.extensions .add input{flex:1 1 260px;min-width:200px;height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:var(--surface);outline:none;user-select:text}
+.extensions .tag{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);font-size:11px;color:var(--muted)}
 .setting input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent)}
 select{padding:5px 8px;border-radius:8px;border:1px solid var(--line);background:var(--surface)}
 dl{display:grid;grid-template-columns:auto 1fr;gap:6px 18px;margin-top:20px}
@@ -130,6 +136,7 @@ body.vertical #panel{grid-column:2;grid-row:2}
       <button type="button" class="icon" id="zoom" hidden aria-label="Zoom da página"></button>
     </form>
     <button class="icon" id="shield" aria-label="Bloqueador neste site"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/></svg><span id="count"></span></button>
+    <button class="icon" id="pick" title="Bloquear elemento: clique no que você quer esconder nesta página" aria-label="Bloquear elemento" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="M10 10l4 4M14 10l-4 4"/></svg></button>
     <button class="icon" id="split" title="Tela dividida: duas abas lado a lado (Ctrl+Shift+S)" aria-label="Tela dividida"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM12 5v14"/></svg></button>
     <button class="icon" id="history" title="Histórico (Ctrl+H)" aria-label="Histórico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg></button>
     <button class="icon" id="bookmarks" title="Favoritos (Ctrl+Shift+O)" aria-label="Favoritos"><svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z"/></svg></button>
@@ -455,7 +462,7 @@ function updateDownloads(items) {
 
 function setting(title, help, control) {
   // botão dentro de <label> dispararia ao clicar no texto: só caixas e menus usam <label>
-  const row = el(control.tagName === 'BUTTON' ? 'div' : 'label', { class: 'setting' });
+  const row = el(control.tagName === 'BUTTON' || control.tagName === 'DIV' ? 'div' : 'label', { class: 'setting' });
   const text = el('span', {}, title);
   text.append(el('small', {}, help));
   row.append(text, control);
@@ -484,6 +491,98 @@ function listsButton(s) {
   return button;
 }
 
+function defaultButton(s) {
+  const done = s.defaultState === 2;
+  const button = el('button', { class: 'btn', id: 'make-default' }, done ? 'É o padrão' : s.defaultBusy ? 'Registrando…' : 'Tornar padrão');
+  button.disabled = done || s.defaultBusy;
+  button.onclick = () => send('make-default');
+  return button;
+}
+
+function installButton() {
+  const button = el('button', { class: 'btn', id: 'install-self' }, 'Instalar');
+  button.onclick = () => send('install-self');
+  return button;
+}
+
+function myFiltersControls(s) {
+  const box = el('div', { class: 'btns' });
+  const undo = el('button', { class: 'btn', id: 'my-filters-undo' }, 'Desfazer o último');
+  undo.disabled = s.myFilters === 0;
+  undo.onclick = () => send('my-filters-undo');
+  // apagar tudo pede um segundo clique, para não ser sem querer
+  const clear = el('button', { class: 'btn', id: 'my-filters-clear' }, 'Apagar todos');
+  clear.disabled = s.myFilters === 0;
+  let armed = false;
+  clear.onclick = () => {
+    if (armed) return send('my-filters-clear');
+    armed = true;
+    clear.textContent = 'Clique de novo';
+    setTimeout(() => { armed = false; clear.textContent = 'Apagar todos'; }, 4000);
+  };
+  box.append(undo, clear);
+  return box;
+}
+
+function extensionsPanel(s) {
+  const box = el('div', { class: 'extensions', id: 'extensions-panel' });
+  if (s.extNote) box.append(el('div', { class: 'note', id: 'ext-note', role: 'status' }, s.extNote));
+  if (!s.extList.length) box.append(el('div', { class: 'note', id: 'ext-empty' }, 'Nenhuma extensão instalada ainda.'));
+  for (const e of s.extList) {
+    const row = el('div', { class: 'setting', 'data-dir': e.dir });
+    const text = el('span', {}, e.name);
+    text.append(el('span', { class: 'tag' }, 'v' + e.version));
+    if (e.all) text.append(el('span', { class: 'tag', title: 'A extensão pode ler e mudar o que você vê em qualquer site' }, 'acessa todos os sites'));
+    text.append(el('small', {}, e.desc || 'Sem descrição.'));
+    const controls = el('div', { class: 'btns' });
+    const on = el('input', { type: 'checkbox', 'aria-label': 'Ligada', title: 'Ligada' });
+    on.checked = e.on;
+    on.onchange = () => send('ext-enable', e.dir + '\t' + (on.checked ? '1' : '0'));
+    controls.append(on);
+    if (e.options) {
+      const options = el('button', { class: 'btn small', title: 'Abre a página de opções da extensão numa aba (pode não funcionar em todas)' }, 'Opções');
+      options.onclick = () => send('ext-open', e.dir + '\toptions');
+      controls.append(options);
+    }
+    if (e.popup) {
+      const popup = el('button', { class: 'btn small', title: 'Abre a janelinha da extensão numa aba (pode não funcionar em todas)' }, 'Janelinha');
+      popup.onclick = () => send('ext-open', e.dir + '\tpopup');
+      controls.append(popup);
+    }
+    const remove = el('button', { class: 'btn small', 'data-remove': e.dir }, 'Remover');
+    let armed = false;
+    remove.onclick = () => {
+      if (armed) return send('ext-remove', e.dir);
+      armed = true;
+      remove.textContent = 'Clique de novo';
+      setTimeout(() => { armed = false; remove.textContent = 'Remover'; }, 4000);
+    };
+    controls.append(remove);
+    row.append(text, controls);
+    box.append(row);
+  }
+  const add = el('div', { class: 'add' });
+  const store = el('input', { id: 'ext-store', type: 'text', spellcheck: 'false', placeholder: 'Link ou número da extensão na loja do Chrome', 'aria-label': 'Link ou número da extensão na loja do Chrome' });
+  const install = el('button', { class: 'btn', id: 'ext-add-store' }, 'Instalar da loja');
+  const file = el('button', { class: 'btn', id: 'ext-add-file', title: 'Escolha o manifest.json de uma extensão descompactada, ou um arquivo .crx ou .zip' }, 'Adicionar arquivo…');
+  const folder = el('button', { class: 'btn', id: 'ext-folder', title: 'Mostra no Explorador de Arquivos a pasta onde as extensões ficam' }, 'Abrir a pasta');
+  for (const button of [install, file]) button.disabled = s.extBusy;
+  install.onclick = () => send('ext-add-store', store.value);
+  store.onkeydown = ev => { if (ev.key === 'Enter' && !install.disabled) install.click(); };
+  file.onclick = () => send('ext-add-file');
+  folder.onclick = () => send('ext-folder');
+  add.append(store, install, file, folder);
+  box.append(add);
+  return box;
+}
+
+function defaultHelp(s) {
+  if (s.defaultState === 2) return 'Links de outros programas e páginas salvas (.html) abrem no Pluma.';
+  return s.defaultNote || (s.defaultState === 1
+    ? 'O Pluma ainda não é o padrão: links de outros programas abrem em outro navegador.'
+    : 'Faz os links de outros programas (e arquivos .html) abrirem no Pluma.');
+}
+
 function settingsPage(page, s) {
   const head = el('div', { class: 'head' });
   const close = el('button', { class: 'btn' }, 'Fechar');
@@ -506,6 +605,18 @@ function settingsPage(page, s) {
       checkbox('auto-lists', s.autoLists, v => send('auto-lists', v ? '1' : '0'))),
     setting('Atualizar as listas agora', s.listsNote || 'Baixa de novo as listas de anúncios, rastreadores e YouTube',
       listsButton(s)),
+    setting('Navegador padrão', defaultHelp(s), defaultButton(s)),
+    setting('Bloquear notificações de sites', 'Recusa sozinho os pedidos "permitir notificações": a origem de muitos anúncios falsos e golpes',
+      checkbox('block-notifications', s.blockNotifications, v => send('notifications', v ? '1' : '0'))),
+    setting('Elementos que você bloqueou',
+      s.myFilters === 0
+        ? 'Nenhum ainda. Use o botão de seleção na barra (ao lado do escudo) para esconder um anúncio com um clique'
+        : s.myFilters + (s.myFilters === 1 ? ' regra guardada' : ' regras guardadas') + ' com o botão "Bloquear elemento"',
+      myFiltersControls(s)),
+    setting('Extensões do Chrome (experimental)',
+      'Carrega extensões que agem dentro das páginas (tema escuro, utilitários de site, scripts). Os botões e janelinhas delas não aparecem na barra do Pluma. Vale na próxima vez que o Pluma abrir. Instale só extensões em que você confia: elas podem ler o que você faz nos sites',
+      checkbox('extensions', s.extensions, v => send('extensions', v ? '1' : '0'))),
+    ...(s.extensions ? [extensionsPanel(s)] : []),
     setting('Abas na vertical', 'Coluna de abas à esquerda, em vez de em cima',
       checkbox('vertical', s.vertical, v => send('vertical', v ? '1' : '0'))),
     setting('Buscador', 'Usado quando você digita algo que não é um endereço',
@@ -516,6 +627,10 @@ function settingsPage(page, s) {
       checkbox('ask-download', s.askDownload, v => send('ask-download', v ? '1' : '0'))),
     setting('Colocar abas paradas em repouso', 'Economiza memória; a aba recarrega quando você volta',
       select('sleep', minutes, String(s.sleep), v => send('sleep', v))),
+    setting('Economia de memória (experimental)', 'Limita os processos do motor das páginas. Vale na próxima vez que o Pluma abrir; se algo der errado, desligue',
+      checkbox('low-memory', s.lowMemory, v => send('low-memory', v ? '1' : '0'))),
+    setting('Instalar no computador', 'Copia o Pluma para a pasta de programas e cria os atalhos. O Pluma fecha, instala e pergunta se pode abrir de novo',
+      installButton()),
     shortcuts
   );
 }
@@ -524,7 +639,7 @@ function drawPanel(s) {
   $('panel').hidden = !s.panel;
   // Downloads muda o tempo todo: a página é montada uma vez e depois só atualizada no lugar.
   const key = s.panel === 'downloads' ? 'downloads'
-    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep, s.askDownload, s.notice, s.autoLists, s.listsBusy, s.listsNote, s.rules, s.vertical]) : '';
+    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep, s.askDownload, s.notice, s.autoLists, s.listsBusy, s.listsNote, s.rules, s.vertical, s.blockNotifications, s.lowMemory, s.defaultState, s.defaultBusy, s.defaultNote, s.myFilters, s.extensions, s.extBusy, s.extNote, s.extList]) : '';
   if (key !== drawnPanel) {
     drawnPanel = key;
     downloadsView = null;
@@ -566,6 +681,9 @@ window.Pluma = {
       : 'Downloads (Ctrl+J)';
     drawFind(s);
     drawContext(s);
+    $('pick').disabled = !/^https?:/.test(s.url);
+    $('pick').classList.toggle('on', s.picking);
+    $('pick').setAttribute('aria-pressed', String(s.picking));
     $('split').classList.toggle('on', s.split.length === 2);
     $('split').setAttribute('aria-pressed', String(s.split.length === 2));
     $('zoom').hidden = s.zoom === 100;
@@ -587,7 +705,7 @@ window.Pluma = {
 };
 
 $('new').onclick = () => send('new');
-for (const name of ['back', 'forward', 'reload', 'home', 'shield']) $(name).onclick = () => send(name);
+for (const name of ['back', 'forward', 'reload', 'home', 'shield', 'pick']) $(name).onclick = () => send(name);
 $('star').onclick = () => send('bookmark');
 $('split').onclick = () => send('split');
 $('zoom').onclick = () => send('zoom', 'reset');
