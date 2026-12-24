@@ -38,8 +38,13 @@ jobs:
           $faltando = @()
           foreach ($f in 'app/Cargo.toml', 'app/Cargo.lock', 'app/build.rs', 'app/icone.ico',
                          'app/src/main.rs', 'app/src/window.rs', 'app/src/webview2.rs',
-                         'core/Cargo.toml', 'core/Cargo.lock', 'ui/toolbar.html',
-                         'ui/newtab.html', 'listas/basico.txt', 'LEIA-ME.md') {
+                         'app/src/updater.rs', 'app/src/dialogs.rs', 'app/src/importer.rs',
+                         'core/Cargo.toml', 'core/Cargo.lock', 'core/src/scriptlets.js', 'ui/toolbar.html',
+                         'ui/newtab.html', 'listas/basico.txt', 'LEIA-ME.md',
+                         'app/src/system.rs', 'app/src/instalar.ps1',
+                         'core/src/instance.rs', 'core/src/defaults.rs',
+                         'core/src/picker.rs', 'core/src/picker.js',
+                         'core/src/extensions.rs', 'app/src/extensions.rs') {
             if (-not (Test-Path -LiteralPath (Join-Path $raiz $f))) { $faltando += $f }
           }
           if ($faltando.Count -gt 0) {
@@ -58,13 +63,38 @@ jobs:
         working-directory: ${{ env.PLUMA_ROOT }}
         run: cargo test --locked --manifest-path core/Cargo.toml
 
-      - name: Baixar as listas completas de bloqueio (EasyList e EasyPrivacy)
+      # As mesmas listas (e os mesmos nomes de arquivo) que o próprio Pluma atualiza depois, a cada
+      # 3 dias. A EasyList e a EasyPrivacy são obrigatórias; se uma das outras falhar, a compilação
+      # segue sem ela (o Pluma baixa de novo quando for aberto).
+      - name: Baixar as listas completas de bloqueio
         working-directory: ${{ env.PLUMA_ROOT }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/Pluma/listas | Out-Null
-          Invoke-WebRequest https://easylist.to/easylist/easylist.txt -OutFile dist/Pluma/listas/easylist.txt -MaximumRetryCount 3 -RetryIntervalSec 5
-          Invoke-WebRequest https://easylist.to/easylist/easyprivacy.txt -OutFile dist/Pluma/listas/easyprivacy.txt -MaximumRetryCount 3 -RetryIntervalSec 5
+          $listas = @(
+            @{ Arquivo = 'easylist.txt';             Obrigatoria = $true;  Url = 'https://easylist.to/easylist/easylist.txt' },
+            @{ Arquivo = 'easyprivacy.txt';          Obrigatoria = $true;  Url = 'https://easylist.to/easylist/easyprivacy.txt' },
+            @{ Arquivo = 'easylist-portuguese.txt';  Obrigatoria = $false; Url = 'https://easylist-downloads.adblockplus.org/easylistportuguese.txt' },
+            @{ Arquivo = 'ublock-filters.txt';       Obrigatoria = $false; Url = 'https://ublockorigin.github.io/uAssets/filters/filters.txt' },
+            @{ Arquivo = 'ublock-quick-fixes.txt';   Obrigatoria = $false; Url = 'https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt' },
+            @{ Arquivo = 'ublock-unbreak.txt';       Obrigatoria = $false; Url = 'https://ublockorigin.github.io/uAssets/filters/unbreak.txt' },
+            @{ Arquivo = 'ublock-badware.txt';       Obrigatoria = $false; Url = 'https://ublockorigin.github.io/uAssets/filters/badware.txt' }
+          )
+          foreach ($lista in $listas) {
+            $destino = Join-Path 'dist/Pluma/listas' $lista.Arquivo
+            try {
+              Invoke-WebRequest $lista.Url -OutFile $destino -MaximumRetryCount 3 -RetryIntervalSec 5
+              $tamanho = (Get-Item -LiteralPath $destino).Length
+              if ($tamanho -lt 300) { throw "arquivo pequeno demais ($tamanho bytes)" }
+              $comeco = (Get-Content -LiteralPath $destino -TotalCount 1)
+              if ($comeco -notmatch '^\s*(\[Adblock|!)') { throw "não parece uma lista de bloqueio" }
+              Write-Host ("OK  " + $lista.Arquivo + " (" + $tamanho + " bytes)")
+            } catch {
+              Remove-Item -LiteralPath $destino -ErrorAction SilentlyContinue
+              if ($lista.Obrigatoria) { throw ("Não consegui baixar " + $lista.Arquivo + ": " + $_) }
+              Write-Warning ("Pulei " + $lista.Arquivo + ": " + $_)
+            }
+          }
 
       - name: Compilar o Pluma
         working-directory: ${{ env.PLUMA_ROOT }}
@@ -76,6 +106,13 @@ jobs:
         run: |
           Copy-Item app/target/release/pluma.exe dist/Pluma/
           Copy-Item LEIA-ME.md dist/Pluma/
+          # O instalador também vai dentro do próprio pluma.exe (Configurações > Instalar); aqui
+          # ele só é colocado ao lado, com dois atalhos de duplo clique.
+          Copy-Item app/src/instalar.ps1 dist/Pluma/Instalar-Pluma.ps1
+          $cabecalho = "@echo off`r`nchcp 65001 >nul`r`n"
+          $chamada = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Instalar-Pluma.ps1"'
+          Set-Content -LiteralPath dist/Pluma/Instalar-Pluma.bat -Encoding ASCII -Value ($cabecalho + "title Instalar o Pluma`r`n" + $chamada + "`r`n")
+          Set-Content -LiteralPath dist/Pluma/Desinstalar-Pluma.bat -Encoding ASCII -Value ($cabecalho + "title Desinstalar o Pluma`r`ncd /d `"%TEMP%`"`r`n" + $chamada + " -Desinstalar`r`n")
           Compress-Archive -Path dist/Pluma -DestinationPath Pluma-windows.zip
 
       - uses: actions/upload-artifact@v7
