@@ -1,0 +1,281 @@
+// Teste em Chromium da parte da página do botão de imagem sobre imagem (PiP).
+// Faz o mesmo que o navegador: pede a lista de vídeos, "arma" um deles, recebe a posição e dá um
+// clique de verdade (o mesmo tipo de clique que o Pluma faz pelo protocolo de depuração).
+//
+//   node testes/pip.js
+
+const { chromium } = require('playwright');
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert/strict');
+
+const agent = fs.readFileSync(path.join(__dirname, '..', 'core/src/pip.js'), 'utf8');
+
+// O que o Chromium de verdade faria, só que controlado: o PiP exige um gesto do usuário.
+const STUBS = `
+(function () {
+  var current = null;
+  window.__pipLog = [];
+  Object.defineProperty(document, 'pictureInPictureEnabled', { value: true, configurable: true });
+  Object.defineProperty(document, 'pictureInPictureElement', { get: function () { return current; }, configurable: true });
+  HTMLVideoElement.prototype.requestPictureInPicture = function () {
+    var video = this;
+    if (!navigator.userActivation.isActive) {
+      window.__pipLog.push('sem gesto: ' + video.id);
+      return Promise.reject(new DOMException('precisa de gesto', 'NotAllowedError'));
+    }
+    current = video;
+    window.__pipLog.push('flutuou: ' + video.id);
+    return Promise.resolve({});
+  };
+  document.exitPictureInPicture = function () { window.__pipLog.push('saiu'); current = null; return Promise.resolve(); };
+  Object.defineProperty(HTMLMediaElement.prototype, 'paused', { get: function () { return !this.hasAttribute('data-playing'); }, configurable: true });
+  Object.defineProperty(HTMLMediaElement.prototype, 'readyState', { get: function () { return this.hasAttribute('data-playing') ? 4 : 0; }, configurable: true });
+  Object.defineProperty(HTMLVideoElement.prototype, 'videoWidth', { get: function () { return +(this.getAttribute('data-vw') || 0); }, configurable: true });
+  Object.defineProperty(HTMLVideoElement.prototype, 'videoHeight', { get: function () { return +(this.getAttribute('data-vh') || 0); }, configurable: true });
+  window.ipc = { postMessage: function (m) { try { window.__ipc(m); } catch (e) { /* só o quadro principal tem a ponte */ } } };
+  window.__seen = [];
+  ['mousedown', 'mouseup', 'click', 'pointerdown'].forEach(function (type) {
+    document.addEventListener(type, function (event) { window.__seen.push(type + ':' + (event.target.id || event.target.localName)); }, true);
+  });
+})();
+`;
+
+const VIDEO = (id, w, h, extra = '') =>
+  `<video id="${id}" style="display:block;width:${w}px;height:${h}px;background:#222" ${extra}></video>`;
+
+const PAGES = {
+  'p1.test/': `<!doctype html><title>Página de teste</title><body style="margin:0">
+    ${VIDEO('v-main', 640, 360, 'data-playing data-vw="1280" data-vh="720" aria-label="Vídeo principal"')}
+    ${VIDEO('v-paused', 320, 180, 'src="data:video/webm;base64,AAAA" data-vw="640" data-vh="360"')}
+    ${VIDEO('v-tiny', 50, 30, 'data-playing')}
+    ${VIDEO('v-off', 400, 220, 'data-playing disablepictureinpicture')}
+    ${VIDEO('v-empty', 400, 220)}
+    <iframe id="same" src="https://p1.test/frame-a" style="width:640px;height:360px;border:0;display:block"></iframe>
+    <div style="height:1400px">espaço</div>
+    <iframe id="cross" src="https://ext.test/frame-b" style="width:640px;height:420px;border:3px solid red;display:block"></iframe>
+    <div style="height:800px">fim</div>
+    <script>
+      window.pageSaw = [];
+      document.getElementById('v-main').addEventListener('click', function () { window.pageSaw.push('click no vídeo'); });
+      window.addEventListener('message', function (e) { window.pageSaw.push('msg'); });
+    </script></body>`,
+  'p1.test/frame-a': `<!doctype html><body style="margin:0">${VIDEO('v-same', 480, 270, 'data-playing data-vw="960" data-vh="540"')}</body>`,
+  'ext.test/frame-b': `<!doctype html><title>quadro de fora</title><body style="margin:0">
+    ${VIDEO('v-cross', 480, 240, 'data-playing data-vw="1920" data-vh="1080"')}
+    <iframe id="deep" src="https://deep.test/frame-c" style="width:300px;height:160px;border:0;display:block"></iframe></body>`,
+  'deep.test/frame-c': `<!doctype html><body style="margin:0">${VIDEO('v-deep', 280, 150, 'data-playing data-vw="640" data-vh="360"')}</body>`,
+  'empty.test/': `<!doctype html><title>sem vídeo</title><p>nada aqui</p>`,
+};
+
+let failures = 0;
+async function step(name, fn) {
+  try { await fn(); console.log('  ok   ' + name); }
+  catch (error) { failures++; console.log('  FALHOU  ' + name + '\n         ' + String(error.message || error).split('\n').join('\n         ')); }
+}
+
+(async () => {
+  const browser = await chromium.launch();
+  const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+  await context.addInitScript({ content: STUBS + '\n' + agent });
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url());
+    const body = PAGES[url.hostname + url.pathname];
+    if (body) return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+    return route.fulfill({ status: 404, body: '' });
+  });
+  const page = await context.newPage();
+  const messages = [];
+  await page.exposeFunction('__ipc', message => messages.push(message));
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+
+  let counter = 0;
+  const nextToken = () => `senha${++counter}`;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function reply(token, kind, timeout = 4000) {
+    const prefix = `pluma-pip\t${token}\t${kind}\t`;
+    const until = Date.now() + timeout;
+    while (Date.now() < until) {
+      const found = messages.find(m => m.startsWith(prefix));
+      if (found) return JSON.parse(found.slice(prefix.length));
+      await sleep(25);
+    }
+    return null;
+  }
+  async function scan() {
+    const token = nextToken();
+    await page.evaluate(t => window.__plumaPip.scan(t), token);
+    return { token, result: await reply(token, 'scan') };
+  }
+  const log = async () => {
+    const all = [];
+    for (const frame of page.frames()) all.push(...await frame.evaluate(() => window.__pipLog.splice(0)));
+    return all;
+  };
+
+  await page.goto('https://p1.test/');
+  await page.waitForTimeout(300);
+
+  let found;
+  await step('o botão acha os vídeos da página e dos quadros, os que tocam primeiro', async () => {
+    found = await scan();
+    const names = found.result.items.map(i => i.t + '|' + i.f + '|' + i.p.join('.') + '|' + i.i);
+    assert.equal(found.result.items.length, 5, JSON.stringify(found.result.items));
+    // tocando primeiro; entre os que tocam, o maior primeiro (v-main 640x360, v-same 480x270, v-cross 480x240, v-deep 280x150)
+    assert.deepEqual(found.result.items.map(i => i.on), [true, true, true, true, false]);
+    assert.equal(found.result.items[0].t, 'Vídeo principal');
+    assert.deepEqual([found.result.items[0].w, found.result.items[0].h], [1280, 720], 'tamanho do vídeo, não da caixa');
+    assert.deepEqual(found.result.items[1].p, [0], 'quadro do mesmo site');
+    assert.equal(found.result.items[2].f, 'ext.test', 'quadro de outro site');
+    assert.deepEqual(found.result.items[2].p, [1]);
+    assert.deepEqual(found.result.items[3].p, [1, 0], 'quadro dentro de quadro');
+    assert.equal(found.result.items[4].on, false, 'o pausado vem por último');
+    assert.equal(found.result.off, 1, 'um vídeo que o site proíbe é contado à parte');
+    assert.ok(names.every(n => !n.includes('v-tiny')), 'vídeo pequeno demais não entra');
+    assert.deepEqual(errors, []);
+  });
+
+  await step('sem pedido do navegador, nada acontece (nem clique nem mensagem forjada)', async () => {
+    await page.mouse.click(300, 100);
+    await page.evaluate(() => { window.postMessage({ pluma: 'pip', type: 'scan', token: 'forjada', path: [] }, '*'); });
+    await page.evaluate(() => { window.postMessage({ pluma: 'pip', type: 'found', token: 'forjada', items: [{ p: [], i: 0 }], off: 0, frames: 0 }, '*'); });
+    await page.waitForTimeout(200);
+    assert.deepEqual(await log(), []);
+    assert.equal(messages.filter(m => m.includes('forjada')).length, 0);
+  });
+
+  async function floatVia(item, expectedLog) {
+    const token = nextToken();
+    await page.evaluate(([t, p, i]) => window.__plumaPip.arm(t, p, i), [token, item.p, item.i]);
+    const ready = await reply(token, 'ready');
+    assert.ok(ready, 'o navegador recebe a posição');
+    assert.ok(ready.w >= 16 && ready.h >= 16);
+    assert.ok(ready.x >= 0 && ready.y >= 0 && ready.x + ready.w <= 1000 && ready.y + ready.h <= 700, 'dentro da janela: ' + JSON.stringify(ready));
+    await page.mouse.click(ready.x + ready.w / 2, ready.y + ready.h / 2);
+    const done = await reply(token, 'done');
+    assert.deepEqual(done, { ok: true, why: 'enter' });
+    assert.deepEqual(await log(), [expectedLog]);
+    return token;
+  }
+
+  await step('arma o vídeo da página: o clique do navegador faz flutuar e a página não vê o clique', async () => {
+    await page.evaluate(() => { window.scrollTo(0, 0); window.__seen.length = 0; window.pageSaw.length = 0; });
+    await floatVia(found.result.items[0], 'flutuou: v-main');
+    assert.deepEqual(await page.evaluate(() => window.__seen), [], 'a página não recebeu mouse nem clique');
+    assert.deepEqual((await page.evaluate(() => window.pageSaw)).filter(x => x !== 'msg'), []);
+    // depois do clique ninguém mais fica de olho: um clique comum chega normal à página
+    await page.mouse.click(300, 100);
+    assert.ok((await page.evaluate(() => window.__seen)).some(s => s.startsWith('click')), 'cliques voltam ao normal');
+    assert.deepEqual(await log(), []);
+  });
+
+  await step('de novo no mesmo vídeo: sai do modo flutuante', async () => {
+    const fresh = (await scan()).result.items[0];
+    assert.equal(fresh.pip, true);
+    const token = nextToken();
+    await page.evaluate(([t, p, i]) => window.__plumaPip.arm(t, p, i), [token, fresh.p, fresh.i]);
+    const ready = await reply(token, 'ready');
+    await page.mouse.click(ready.x + ready.w / 2, ready.y + ready.h / 2);
+    assert.deepEqual(await reply(token, 'done'), { ok: true, why: 'exit' });
+    assert.deepEqual(await log(), ['saiu']);
+  });
+
+  await step('vídeo dentro de quadro do mesmo site (rolando a página até ele)', async () => {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await floatVia(found.result.items[1], 'flutuou: v-same');
+  });
+
+  await step('vídeo dentro de quadro de OUTRO site, longe na página', async () => {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await floatVia(found.result.items[2], 'flutuou: v-cross');
+  });
+
+  await step('vídeo num quadro dentro de outro quadro de outro site', async () => {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await floatVia(found.result.items[3], 'flutuou: v-deep');
+  });
+
+  await step('vídeo parado também pode ser escolhido', async () => {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await floatVia(found.result.items[4], 'flutuou: v-paused');
+  });
+
+  await step('armado e ninguém clica: expira, sem flutuar e sem deixar a página presa', async () => {
+    const token = nextToken();
+    await page.evaluate(([t, p, i]) => window.__plumaPip.arm(t, p, i), [token, found.result.items[0].p, found.result.items[0].i]);
+    assert.ok(await reply(token, 'ready'));
+    const done = await reply(token, 'done', 6000);
+    assert.deepEqual(done, { ok: false, why: 'timeout' });
+    assert.deepEqual(await log(), []);
+    await page.evaluate(() => { window.__seen.length = 0; });
+    await page.mouse.click(300, 100);
+    assert.ok((await page.evaluate(() => window.__seen)).length > 0, 'a página voltou a receber cliques');
+  });
+
+  await step('clique inventado pela própria página não faz nada (só clique de verdade conta)', async () => {
+    const token = nextToken();
+    await page.evaluate(([t, p, i]) => window.__plumaPip.arm(t, p, i), [token, found.result.items[0].p, found.result.items[0].i]);
+    assert.ok(await reply(token, 'ready'));
+    await page.evaluate(() => {
+      const v = document.getElementById('v-main');
+      for (const type of ['mousedown', 'mouseup', 'click']) v.dispatchEvent(new MouseEvent(type, { bubbles: true }));
+    });
+    await page.waitForTimeout(150);
+    assert.deepEqual(await log(), []);
+    assert.deepEqual(await reply(token, 'done', 6000), { ok: false, why: 'timeout' });
+  });
+
+  await step('vídeo que sumiu: avisa em vez de ficar esperando', async () => {
+    const token = nextToken();
+    await page.evaluate(t => window.__plumaPip.arm(t, [], 99), token);
+    assert.deepEqual(await reply(token, 'done'), { ok: false, why: 'missing' });
+    const other = nextToken();
+    await page.evaluate(t => window.__plumaPip.arm(t, [7], 0), other);
+    assert.deepEqual(await reply(other, 'done'), { ok: false, why: 'missing' });
+  });
+
+  await step('plano B: o botão "Flutuar este vídeo" sobre o vídeo, em quadro de outro site', async () => {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    // (o passo anterior deixou esse vídeo flutuando; sai dele para começar do zero)
+    await page.frames().find(f => f.url().includes('frame-b')).evaluate(() => document.exitPictureInPicture());
+    await log();
+    const item = found.result.items[2];
+    const token = nextToken();
+    await page.evaluate(([t, p, i]) => window.__plumaPip.fallback(t, p, i), [token, item.p, item.i]);
+    await page.waitForTimeout(500);
+    const box = await page.frames().find(f => f.url().includes('frame-b')).locator('#v-cross').boundingBox();
+    assert.ok(box, 'o vídeo está na tela');
+    // o botão fica no meio do vídeo
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    assert.deepEqual(await reply(token, 'done'), { ok: true, why: 'enter' });
+    assert.deepEqual(await log(), ['flutuou: v-cross']);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    assert.deepEqual(await log(), [], 'o botão some depois de usado');
+  });
+
+  await step('página sem vídeo: lista vazia, sem erro', async () => {
+    const other = await context.newPage();
+    await other.exposeFunction('__ipc', m => messages.push(m));
+    await other.goto('https://empty.test/');
+    const token = nextToken();
+    await other.evaluate(t => window.__plumaPip.scan(t), token);
+    assert.deepEqual(await reply(token, 'scan'), { items: [], off: 0 });
+    await other.close();
+  });
+
+  await step('o texto que volta nunca tem tabulação ou quebra de linha que confunda o navegador', async () => {
+    const lines = messages.filter(m => m.startsWith('pluma-pip\t'));
+    assert.ok(lines.length > 5);
+    for (const line of lines) {
+      const parts = line.split('\t');
+      assert.equal(parts.length, 4, line);
+      assert.doesNotThrow(() => JSON.parse(parts[3]));
+    }
+  });
+
+  assert.deepEqual(errors, []);
+  await browser.close();
+  console.log(failures ? `\n${failures} FALHA(S)` : '\nTUDO CERTO (PiP)');
+  process.exit(failures ? 1 : 0);
+})().catch(error => { console.error(error); process.exit(1); });

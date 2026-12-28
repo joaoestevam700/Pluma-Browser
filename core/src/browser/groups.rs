@@ -30,6 +30,10 @@ pub enum Context {
     None,
     Tab(Id),
     Group(u32),
+    /// A faixa do botão de imagem sobre imagem (vídeos achados ou aviso).
+    Pip,
+    /// A faixa que avisa de uma versão nova do Pluma.
+    Update,
 }
 
 impl Context {
@@ -38,6 +42,8 @@ impl Context {
             Context::None => "{\"kind\":\"\",\"id\":0}".to_string(),
             Context::Tab(id) => format!("{{\"kind\":\"tab\",\"id\":{id}}}"),
             Context::Group(id) => format!("{{\"kind\":\"group\",\"id\":{id}}}"),
+            Context::Pip => "{\"kind\":\"pip\",\"id\":0}".to_string(),
+            Context::Update => "{\"kind\":\"update\",\"id\":0}".to_string(),
         }
     }
 }
@@ -115,9 +121,14 @@ impl Browser {
             Context::None => false,
             Context::Tab(id) => self.tab(id).is_none(),
             Context::Group(g) => self.group_pos(g).is_none(),
+            Context::Pip => self.tab(self.pip.tab).is_none(),
+            Context::Update => false,
         };
         if gone {
             self.context = Context::None;
+            if self.tab(self.pip.tab).is_none() {
+                self.pip = super::floating::PipState::default();
+            }
         }
         gone
     }
@@ -174,7 +185,11 @@ impl Browser {
                     Context::Group(id)
                 };
             }
-            "context-close" => self.context = Context::None,
+            "context-close" => {
+                self.update_strip_closed();
+                self.context = Context::None;
+                self.pip = super::floating::PipState::default();
+            }
             "group-new" => {
                 let Some(tab) = tab_ok else {
                     return Vec::new();
@@ -450,6 +465,8 @@ mod tests {
         match b.context {
             Context::Tab(id) => assert!(b.tab(id).is_some()),
             Context::Group(g) => assert!(b.groups.iter().any(|x| x.id == g)),
+            Context::Pip => assert!(b.tab(b.pip.tab).is_some()),
+            Context::Update => {}
             Context::None => {}
         }
     }

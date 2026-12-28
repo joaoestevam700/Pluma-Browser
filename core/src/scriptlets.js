@@ -418,6 +418,173 @@
       document.querySelectorAll(name).forEach(check);
     };
 
+    // --- pedidos de rede: fetch e XMLHttpRequest que combinam com o texto não saem do navegador ---
+    // "url:/pagead/ method:POST" ou só um pedaço de endereço. Sem nenhum critério não vale (evita
+    // desligar a rede da página por uma regra mal escrita).
+    function propsMatcher(props) {
+      var tests = [];
+      String(props || '').split(/\s+/).filter(Boolean).forEach(function (token) {
+        var m = /^(url|method):(.*)$/.exec(token), name = m ? m[1] : 'url', value = m ? m[2] : token;
+        if (value !== '') tests.push([name, matcher(value)]);
+      });
+      return {
+        usable: tests.length > 0,
+        test: function (url, method) {
+          return tests.every(function (t) { return t[1](t[0] === 'url' ? url : method); });
+        }
+      };
+    }
+    function fakeBody(kind) { return kind === 'emptyObj' ? '{}' : ''; }
+
+    S['no-fetch-if'] = function (props, bodyKey, body) {
+      var wanted = propsMatcher(props);
+      if (!wanted.usable || !native.fetch || !window.Response) return;
+      var previous = window.fetch;
+      window.fetch = function (input, init) {
+        try {
+          var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+          var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+          if (wanted.test(url, method)) {
+            return Promise.resolve(new Response(fakeBody(bodyKey === 'responseBody' ? body : ''), { status: 200, statusText: 'OK' }));
+          }
+        } catch (e) { /* ignora */ }
+        return previous.apply(this, arguments);
+      };
+    };
+
+    S['no-xhr-if'] = function (props, bodyKey, body) {
+      var wanted = propsMatcher(props);
+      if (!wanted.usable || !window.XMLHttpRequest) return;
+      var proto = XMLHttpRequest.prototype, nativeOpen = proto.open, nativeSend = proto.send;
+      var marked = new WeakMap();
+      proto.open = function (method, url) {
+        try { marked.set(this, wanted.test(String(url), String(method).toUpperCase())); } catch (e) { /* ignora */ }
+        return nativeOpen.apply(this, arguments);
+      };
+      proto.send = function () {
+        if (!marked.get(this)) return nativeSend.apply(this, arguments);
+        var xhr = this, text = fakeBody(bodyKey === 'responseBody' ? body : '');
+        var fields = { readyState: 4, status: 200, statusText: 'OK', response: text, responseText: text, responseURL: '' };
+        try {
+          Object.keys(fields).forEach(function (k) {
+            Object.defineProperty(xhr, k, { configurable: true, get: function () { return fields[k]; } });
+          });
+        } catch (e) { /* ignora */ }
+        setTimeout(function () {
+          ['readystatechange', 'load', 'loadend'].forEach(function (type) {
+            try { xhr.dispatchEvent(new Event(type)); } catch (e) { /* ignora */ }
+          });
+        }, 1);
+      };
+    };
+
+    // --- guardar valores simples: cookie, localStorage, sessionStorage (só valores de uma lista) ---
+    var STORABLE = { 'true': 'true', 'false': 'false', 'yes': 'yes', 'no': 'no', 'on': 'on', 'off': 'off', 'accept': 'accept',
+      'accepted': 'accepted', 'reject': 'reject', 'rejected': 'rejected', 'allow': 'allow', 'allowed': 'allowed',
+      'deny': 'deny', 'denied': 'denied', 'granted': 'granted', 'decline': 'decline', 'declined': 'declined',
+      'essential': 'essential', 'necessary': 'necessary', 'dismiss': 'dismiss', 'dismissed': 'dismissed', 'hide': 'hide',
+      'hidden': 'hidden', 'ok': 'ok', 'null': 'null', 'undefined': 'undefined', 'emptyStr': '', '': '', 'emptyObj': '{}',
+      'emptyArr': '[]', '{}': '{}', '[]': '[]' };
+    function storable(raw) {
+      raw = String(raw == null ? '' : raw);
+      if (Object.prototype.hasOwnProperty.call(STORABLE, raw)) return STORABLE[raw];
+      if (/^\d{1,3}$/.test(raw)) return raw;
+      return null;
+    }
+    S['set-cookie'] = function (name, value) {
+      var v = storable(value);
+      if (!/^[\w.-]{1,60}$/.test(String(name || '')) || v === null || v === '{}' || v === '[]') return;
+      try { document.cookie = name + '=' + encodeURIComponent(v) + '; path=/; max-age=31536000; SameSite=Lax'; } catch (e) { /* ignora */ }
+    };
+    function storageSetter(which) {
+      return function (key, value) {
+        var v = value === '$remove$' ? '$remove$' : storable(value);
+        if (!/^[\w.:-]{1,80}$/.test(String(key || '')) || v === null) return;
+        try {
+          var store = window[which];
+          if (v === '$remove$') store.removeItem(key); else store.setItem(key, v);
+        } catch (e) { /* sem acesso ao armazenamento */ }
+      };
+    }
+    S['set-local-storage-item'] = storageSetter('localStorage');
+    S['set-session-storage-item'] = storageSetter('sessionStorage');
+
+    S['set-attr'] = function (selector, attr, value) {
+      var v = storable(value);
+      if (!selector || String(selector).length > 500 || !/^[\w:.-]{1,40}$/.test(String(attr || '')) || v === null || /^on/i.test(attr)) return;
+      whenReady(function () {
+        document.querySelectorAll(selector).forEach(function (node) { node.setAttribute(attr, v); });
+      }, true);
+    };
+
+    // --- coisas que abrem janelas, rodam código ou escondem o destino de um link ---
+    S['disable-newtab-links'] = function () {
+      document.addEventListener('click', function (event) {
+        for (var node = event.target; node; node = node.parentNode) {
+          if (node.localName === 'a' && node.hasAttribute && node.hasAttribute('target') && /^_blank$/i.test(node.getAttribute('target'))) {
+            event.stopPropagation(); event.preventDefault(); return;
+          }
+        }
+      }, true);
+    };
+    S['noeval'] = function () { window.eval = noop; };
+    S['noeval-if'] = function (needle) {
+      var test = matcher(needle), previous = window.eval;
+      if (needle === undefined || needle === '') return;
+      window.eval = function (code) {
+        try { if (test(String(code))) return undefined; } catch (e) { /* ignora */ }
+        return previous.apply(this, arguments);
+      };
+    };
+    // Troca o endereço de links "de passagem" pelo endereço de verdade, antes do clique.
+    S['href-sanitizer'] = function (selector, source) {
+      source = source || 'text';
+      if (!selector || String(selector).length > 500) return;
+      function target(node) {
+        var raw;
+        if (source === 'text') raw = (node.textContent || '').trim();
+        else if (source.charAt(0) === '[' && source.slice(-1) === ']') raw = node.getAttribute(source.slice(1, -1)) || '';
+        else if (source.charAt(0) === '?') {
+          try { raw = new URL(node.href, location.href).searchParams.get(source.slice(1)) || ''; } catch (e) { raw = ''; }
+        } else return null;
+        if (!raw) return null;
+        try {
+          var url = new URL(raw, location.href);
+          return /^https?:$/.test(url.protocol) ? url.href : null;
+        } catch (e) { return null; }
+      }
+      whenReady(function () {
+        document.querySelectorAll(selector).forEach(function (node) {
+          if (node.localName !== 'a') return;
+          var real = target(node);
+          if (real && real !== node.href) node.setAttribute('href', real);
+        });
+      }, true);
+    };
+
+    // --- acelerar contagens regressivas ---
+    function timerBooster(name) {
+      return function (needle, delay, boost) {
+        var matchCode = matcher(needle), wanted = delay === undefined || delay === '' || delay === '*' ? 1000 : parseInt(delay, 10);
+        var factor = parseFloat(boost);
+        if (!(factor >= 0.001 && factor <= 50)) factor = 0.05;
+        var original = window[name];
+        window[name] = function (callback, ms) {
+          try {
+            var code = typeof callback === 'function' ? native.fnToString.call(callback) : String(callback);
+            if ((ms === undefined ? 0 : +ms) === wanted && matchCode(code)) {
+              var args = Array.prototype.slice.call(arguments);
+              args[1] = Math.max(1, Math.round(wanted * factor));
+              return original.apply(this, args);
+            }
+          } catch (e) { /* ignora */ }
+          return original.apply(this, arguments);
+        };
+      };
+    }
+    S['adjust-setTimeout'] = timerBooster('setTimeout');
+    S['adjust-setInterval'] = timerBooster('setInterval');
+
     // ----- aplicar -----
     var ALIAS = {
       'set': 'set-constant', 'aopr': 'abort-on-property-read', 'aopw': 'abort-on-property-write',
@@ -426,7 +593,10 @@
       'nostif': 'no-setTimeout-if', 'setTimeout-defuser': 'no-setTimeout-if',
       'nosiif': 'no-setInterval-if', 'setInterval-defuser': 'no-setInterval-if',
       'aeld': 'prevent-addEventListener', 'addEventListener-defuser': 'prevent-addEventListener',
-      'nowoif': 'window.open-defuser', 'no-window-open-if': 'window.open-defuser'
+      'nowoif': 'window.open-defuser', 'no-window-open-if': 'window.open-defuser',
+      'prevent-fetch': 'no-fetch-if', 'prevent-xhr': 'no-xhr-if',
+      'nano-stb': 'adjust-setTimeout', 'nano-setTimeout-booster': 'adjust-setTimeout',
+      'nano-sib': 'adjust-setInterval', 'nano-setInterval-booster': 'adjust-setInterval'
     };
     if (off['*']) return;
     rules.forEach(function (rule) {

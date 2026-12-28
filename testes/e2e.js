@@ -127,6 +127,12 @@ async function run(effect) {
       if (effect.url) tab.page.goto(effect.url).catch(() => {});
       else { tab.url = ''; await tab.page.setContent(effect.html); }
       return;
+    // o modo leitura roda de verdade na página de teste; a impressão só é anotada
+    case 'page-script':
+      log.actions.push(effect);
+      if (!/^window\.print/.test(effect.script)) await tab.page.evaluate(effect.script).catch(() => {});
+      return;
+    case 'show-page': tab.url = ''; return tab.page.setContent(effect.html);
     case 'destroy': tabs.delete(effect.id); return tab.page.close();
     case 'show': visible = effect.id; return;
     case 'reload': tab.page.reload().catch(() => {}); return;
@@ -136,6 +142,7 @@ async function run(effect) {
     // a parte do Windows é que abre arquivos e controla o download; aqui só se anota o pedido
     case 'open-file': case 'show-file': case 'cancel-download': case 'pause-download': case 'resume-download':
     case 'extension-pick-file': case 'extension-archive': case 'extension-download': case 'extension-add': case 'extension-remove': case 'extension-enable': case 'extension-open': case 'extensions-folder':
+    case 'pip-script': case 'pip-click': case 'update-check': case 'update-download': case 'update-restart':
     case 'find-start': case 'find-step': case 'find-stop': case 'set-zoom': case 'import-bookmarks': case 'refresh-scriptlets': case 'update-lists': case 'make-default': case 'install-self':
       log.actions.push(effect); return;
     // o campo de busca só existe depois do redesenho da barra (a parte do Windows faz igual)
@@ -428,6 +435,165 @@ const step = text => console.log('ok -', text);
   await ui.keyboard.press('Escape');
   await until('painel fechado', () => state.panel === '');
   step('extensões: ligar, adicionar, nomes hostis como texto, ligar/desligar, opções, loja do Chrome, remover');
+
+  // ----- botão Extensões na barra -----
+  await ui.click('#ext-button');
+  await until('painel de extensões pelo botão', async () => state.panel === 'extensions' && (await ui.locator('#ext-off').count()) === 1);
+  assert.equal(await ui.locator('#ext-button.on').count(), 1, 'o botão fica marcado enquanto o painel está aberto');
+  assert.match(await ui.textContent('#ext-off'), /botão Extensões/, 'o texto manda procurar o botão da barra');
+  await ui.click('#extensions');
+  await until('ligadas pelo painel do botão', async () => state.extensions === true && (await ui.locator('#extensions-panel').count()) === 1);
+  assert.equal(await ui.locator('#ext-restart').count(), 1, 'avisa que precisa reabrir o Pluma');
+  await ui.click('#ext-button');
+  await until('painel fechado pelo mesmo botão', () => state.panel === '');
+  assert.equal(await ui.locator('#ext-button.on').count(), 0);
+  await ui.click('#ext-button');
+  await until('painel aberto de novo', () => state.panel === 'extensions');
+  await ui.click('#extensions');
+  await until('desligadas de novo', () => state.extensions === false);
+  await ui.keyboard.press('Escape');
+  await until('painel fechado', () => state.panel === '');
+  step('botão Extensões na barra: abre e fecha o painel, liga a partir dele');
+
+  // ----- imagem sobre imagem (PiP) -----
+  await go('noticias.exemplo.com');
+  await until('página de notícias aberta', async () => state.url === 'https://noticias.exemplo.com/' && (await hidden('.adsbygoogle')));
+  const pipScripts = () => log.actions.filter(a => a.t === 'pip-script');
+  const pipToken = () => /\("([0-9a-f]{32})"\);$/.exec(pipScripts().at(-1).script)[1];
+  const pipBody = (token, kind, data) => `pluma-pip\t${token}\t${kind}\t${JSON.stringify(data)}`;
+  const video = (i, on, title) => ({ p: [], i, w: 640, h: 360, on, mu: false, pip: false, t: title, f: 'video.exemplo.com' });
+  assert.equal(await ui.locator('#pip').isDisabled(), false, 'o botão vale em páginas da internet');
+  await ui.click('#pip');
+  await until('procurando vídeos', async () => state.context.kind === 'pip' && /Procurando vídeos/.test(await ui.textContent('#ctx')));
+  assert.equal(pipScripts().length, 1);
+  assert.equal(await ui.locator('#pip.on').count(), 1);
+  const pipFirst = pipToken();
+  // um site qualquer não adivinha a senha: nada acontece
+  await page().evaluate(t => window.ipc.postMessage(t), pipBody('0'.repeat(32), 'scan', { items: [video(0, true, 'x')], off: 0 }));
+  await page().evaluate(t => window.ipc.postMessage(t), pipBody('', 'scan', { items: [video(0, true, 'x')], off: 0 }));
+  assert.equal(state.pip.phase, 'scan', 'resposta sem a senha certa é ignorada');
+  // dois vídeos, nenhum tocando, um com título hostil: a pessoa escolhe
+  await page().evaluate(t => window.ipc.postMessage(t), pipBody(pipFirst, 'scan', { items: [video(0, false, 'Aula 1'), video(1, false, HOSTILE)], off: 0 }));
+  await until('opções de vídeo', () => ui.locator('.chip-video').count().then(n => n === 2));
+  assert.equal(await ui.locator('#ctx img').count(), 0, 'título de vídeo hostil é só texto');
+  assert.match(await ui.locator('.chip-video').nth(1).textContent(), /<img src=x/);
+  assert.match(await ui.locator('.chip-video').first().textContent(), /Aula 1 · 640×360/);
+  await screenshot('pip-escolha');
+  await ui.locator('.chip-video').nth(1).click();
+  await until('armando o vídeo escolhido', () => pipScripts().length === 2);
+  assert.match(pipScripts().at(-1).script, /arm\(t,\[\],1\)/, 'pede o segundo vídeo');
+  const pipSecond = pipToken();
+  // a página avisa onde o vídeo está: o clique de verdade (confiável) é pedido ao navegador
+  await page().evaluate(t => window.ipc.postMessage(t), pipBody(pipSecond, 'ready', { x: 100, y: 200, w: 640, h: 360 }));
+  await until('clique pedido', () => log.actions.some(a => a.t === 'pip-click'));
+  const pipClick = log.actions.find(a => a.t === 'pip-click');
+  assert.deepEqual([pipClick.x, pipClick.y], [420, 380], 'o clique vai no centro do vídeo');
+  await page().evaluate(t => window.ipc.postMessage(t), pipBody(pipSecond, 'done', { ok: true }));
+  await until('faixa fechada ao flutuar', () => state.context.kind === '');
+  assert.equal(await ui.locator('#pip.on').count(), 0);
+  // um vídeo tocando e um parado: o que toca é escolhido sozinho
+  await ui.click('#pip');
+  await until('nova procura', () => pipScripts().length === 3);
+  await page().evaluate(t => window.ipc.postMessage(t), pipBody(pipToken(), 'scan', { items: [video(0, false, 'Parado'), video(1, true, 'Tocando')], off: 0 }));
+  await until('vídeo que toca já escolhido', () => pipScripts().length === 4);
+  assert.match(pipScripts().at(-1).script, /arm\(t,\[\],1\)/);
+  assert.equal(await ui.locator('.chip-video').count(), 0, 'sem pergunta quando só um toca');
+  // falha explicada, sem travar
+  await page().evaluate(t => window.ipc.postMessage(t), pipBody(pipToken(), 'done', { ok: false, why: 'nopip' }));
+  await until('aviso de falha', async () => state.pip.phase === 'idle' && state.pip.note.length > 0 && (await ui.textContent('#ctx')).includes(state.pip.note));
+  await ui.keyboard.press('Escape');
+  await until('faixa fechada', () => state.context.kind === '');
+  // sem vídeo
+  await ui.click('#pip');
+  await until('procura sem vídeo', () => pipScripts().length === 5);
+  await page().evaluate(t => window.ipc.postMessage(t), pipBody(pipToken(), 'scan', { items: [], off: 0 }));
+  await until('nenhum vídeo', async () => /Não achei nenhum vídeo/.test(await ui.textContent('#ctx')));
+  await ui.click('#pip');
+  await until('botão fecha a faixa', () => state.context.kind === '');
+  // ----- modo leitura (F9) e impressão (Ctrl+P) -----
+  assert.equal(await ui.locator('#reader').isDisabled(), false);
+  await ui.click('#reader');
+  await until('leitura pedida', () => log.actions.some(a => a.t === 'page-script' && a.script.includes('pluma-reader-host')));
+  // esta página tem pouco texto: o aviso aparece e some sozinho
+  await until('aviso de página sem texto', async () => (await page().locator('#pluma-reader-host .msg').textContent()).includes('não parece ter um texto'));
+  await ui.click('#settings');
+  await until('configurações abertas', () => state.panel === 'settings');
+  await send('cmd', 'print');
+  await until('painel fechado para imprimir', () => state.panel === '');
+  assert.equal(log.actions.filter(a => a.t === 'page-script').at(-1).script, 'window.print()');
+  step('modo leitura (aviso numa página sem texto) e impressão pedem o script certo à página ativa');
+
+  // abas sem página da internet não têm o botão
+  await ui.click('#new');
+  await until('aba nova', () => ui.locator('.tab').count().then(n => n >= 3));
+  await until('botão desligado em aba nova', () => ui.locator('#pip').isDisabled());
+  assert.equal(await ui.locator('#reader').isDisabled(), true);
+  await ui.click('.tab.active .x');
+  await until('aba nova fechada', async () => state.url === 'https://noticias.exemplo.com/');
+  step('imagem sobre imagem: procurar, escolher entre vários, tocando vai direto, clique no centro, falha explicada');
+
+  // ----- atualização do próprio Pluma -----
+  await ui.click('#settings');
+  await until('configurações (atualização)', () => ui.locator('#update-main').count().then(n => n === 1));
+  assert.equal(state.autoUpdate, true, 'atualização automática começa ligada');
+  assert.equal(await ui.textContent('#update-main'), 'Procurar agora');
+  assert.match(await ui.textContent('.setting:has(#update-main)'), /Você está na versão 0\.2\.0\./);
+  assert.equal(await ui.locator('#auto-update').isChecked(), true);
+  await ui.click('#auto-update');
+  await until('automática desligada', () => state.autoUpdate === false);
+  await ui.click('#auto-update');
+  await until('automática ligada', () => state.autoUpdate === true);
+  const updChecks = () => log.actions.filter(a => a.t === 'update-check');
+  await ui.click('#update-main');
+  await until('procurando', async () => (await ui.textContent('#update-main')) === 'Procurando…' && (await ui.locator('#update-main').isDisabled()));
+  assert.deepEqual(updChecks().at(-1), { t: 'update-check', manual: true });
+  // sem versão nova
+  await send('update-checked', 1, '0.2.0', 100);
+  await until('já é a mais recente', () => ui.locator('.setting small', { hasText: 'já está na versão mais recente' }).count().then(n => n === 1));
+  assert.equal(state.context.kind, '', 'sem versão nova a faixa não aparece');
+  // erro (repositório privado)
+  await ui.click('#update-main');
+  await send('update-checked', 1, 'erro: O GitHub não achou versões publicadas (o repositório é privado ou ainda não tem nenhuma).', 101);
+  await until('erro explicado', () => ui.locator('.setting small', { hasText: 'repositório é privado' }).count().then(n => n === 1));
+  // versão nova: com a automática ligada já baixa
+  await ui.click('#update-main');
+  await send('update-checked', 1, '9.9.9', 102);
+  await until('baixando sozinho', () => log.actions.some(a => a.t === 'update-download'));
+  assert.equal(log.actions.find(a => a.t === 'update-download').version, '9.9.9');
+  await ui.keyboard.press('Escape');
+  await until('painel fechado', () => state.panel === '');
+  await until('faixa de atualização', async () => state.context.kind === 'update' && /Baixando o Pluma 9\.9\.9/.test(await ui.textContent('#ctx')));
+  await send('update-downloaded', 'ok');
+  await until('pronto para reiniciar', async () => /pronto/.test(await ui.textContent('#ctx')) && (await ui.getByRole('button', { name: 'Reiniciar agora', exact: true }).count()) === 1);
+  await screenshot('atualizacao-faixa');
+  // "O que muda" abre as novidades da versão numa aba
+  const tabsBeforeNews = await ui.locator('.tab').count();
+  await ui.getByRole('button', { name: 'O que muda', exact: true }).click();
+  await until('aba com as novidades', () => ui.locator('.tab').count().then(n => n === tabsBeforeNews + 1));
+  await until('novidades mostradas', async () => (await page().textContent('body')).includes('novidade de teste'));
+  await screenshot('atualizacao-novidades');
+  // a faixa continua ao trocar de aba; "Depois" a esconde até sair outra versão
+  assert.equal(state.context.kind, 'update');
+  await ui.getByRole('button', { name: 'Depois', exact: true }).click();
+  await until('faixa escondida', () => state.context.kind === '');
+  await ui.click('#settings');
+  await until('configurações com versão pronta', async () => (await ui.textContent('#update-main')) === 'Reiniciar agora');
+  const updRestarts = () => log.actions.filter(a => a.t === 'update-restart').length;
+  await ui.click('#update-main');
+  assert.equal(updRestarts(), 1, 'pede ao Windows para trocar o programa e reabrir');
+  // a troca não deu certo: volta ao estado de "disponível" com o motivo
+  await send('update-install-failed', 'sem permissão para mudar o arquivo do Pluma.');
+  await screenshot('atualizacao-configuracoes');
+  await until('falha na troca explicada', async () => (await ui.textContent('#update-main')) === 'Atualizar agora' && (await ui.locator('.setting small', { hasText: 'Não consegui trocar o programa' }).count()) === 1);
+  await ui.click('#update-news');
+  await until('histórico de mudanças aberto', async () => (await page().textContent('body')).includes('0.2.0'));
+  await ui.keyboard.press('Escape');
+  await until('painel fechado de novo', () => state.panel === '');
+  // procura automática: só quando a opção está ligada e já passou o tempo
+  const autoBefore = updChecks().length;
+  await ask('update-poll', 100 + 60);
+  assert.equal(updChecks().length, autoBefore, 'versão nova já conhecida: não procura de novo agora');
+  step('atualização do Pluma: procurar, erro explicado, baixar sozinho, faixa, O que muda, Depois, reiniciar, falha na troca, novidades');
 
   // ----- downloads: a parte do Windows avisa o núcleo, aqui o teste faz esse papel -----
   const FILE = 'C:\\Users\\ana\\Downloads\\relatório.pdf';

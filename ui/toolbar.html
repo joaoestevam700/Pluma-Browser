@@ -89,6 +89,7 @@ dd{color:var(--muted)}
 #ctx>*{flex:none}
 #ctx .ctx-title{max-width:200px;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
 #ctx .grow{flex:1}
+#ctx .chip-video{max-width:300px;overflow:hidden;text-overflow:ellipsis}
 #ctx input{width:170px;height:28px;padding:0 10px;border-radius:14px;border:1px solid var(--line);background:var(--surface);outline:none;user-select:text}
 #ctx input:focus{border-color:var(--accent)}
 .dot{width:20px;height:20px;border-radius:50%;background:var(--g);border:2px solid var(--raised);box-shadow:0 0 0 1px var(--line)}
@@ -137,9 +138,12 @@ body.vertical #panel{grid-column:2;grid-row:2}
     </form>
     <button class="icon" id="shield" aria-label="Bloqueador neste site"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/></svg><span id="count"></span></button>
     <button class="icon" id="pick" title="Bloquear elemento: clique no que você quer esconder nesta página" aria-label="Bloquear elemento" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="M10 10l4 4M14 10l-4 4"/></svg></button>
+    <button class="icon" id="reader" title="Modo leitura (F9): só o texto da página, sem o resto" aria-label="Modo leitura"><svg viewBox="0 0 24 24"><path d="M4 5.5C6.5 4.5 9.5 4.5 12 6c2.5-1.5 5.5-1.5 8-.5V18c-2.5-1-5.5-1-8 .5-2.5-1.5-5.5-1.5-8-.5z"/><path d="M12 6v12.5"/></svg></button>
+    <button class="icon" id="pip" title="Imagem sobre imagem: deixa o vídeo da página flutuando numa janelinha" aria-label="Imagem sobre imagem" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 6h16v12H4z"/><path d="M12 12h6v4h-6z" fill="currentColor"/></svg></button>
     <button class="icon" id="split" title="Tela dividida: duas abas lado a lado (Ctrl+Shift+S)" aria-label="Tela dividida"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM12 5v14"/></svg></button>
     <button class="icon" id="history" title="Histórico (Ctrl+H)" aria-label="Histórico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg></button>
     <button class="icon" id="bookmarks" title="Favoritos (Ctrl+Shift+O)" aria-label="Favoritos"><svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z"/></svg></button>
+    <button class="icon" id="ext-button" title="Extensões" aria-label="Extensões"><svg viewBox="0 0 24 24"><path d="M9 4h3v1.5a1.5 1.5 0 1 0 3 0V4h4v4h-1.5a1.5 1.5 0 1 0 0 3H19v5h-4v-1.5a1.5 1.5 0 1 0-3 0V16H5v-5h1.5a1.5 1.5 0 1 0 0-3H5V4z"/></svg></button>
     <button class="icon" id="downloads" title="Downloads (Ctrl+J)" aria-label="Downloads"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg><span id="dlcount"></span></button>
     <button class="icon" id="settings" title="Configurações" aria-label="Configurações"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
   </div>
@@ -151,7 +155,7 @@ body.vertical #panel{grid-column:2;grid-row:2}
     <button class="icon" id="find-next" title="Próximo resultado (Enter)" aria-label="Próximo resultado"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
     <button class="icon" id="find-close" title="Fechar (Esc)" aria-label="Fechar a busca"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </div>
-  <div id="ctx" role="toolbar" aria-label="Opções da aba ou do grupo" hidden></div>
+  <div id="ctx" role="toolbar" aria-label="Opções da aba, do grupo ou do vídeo" hidden></div>
 </header>
 <main id="panel" hidden></main>
 <datalist id="suggestions"></datalist>
@@ -227,7 +231,7 @@ function drawContext(s) {
   const box = $('ctx');
   box.hidden = !c.kind;
   const tab = c.kind === 'tab' ? s.tabs.find(t => t.id === c.id) : null;
-  const key = JSON.stringify([c, s.groups, tab, s.active, s.split]);
+  const key = JSON.stringify([c, s.groups, tab, s.active, s.split, c.kind === 'pip' ? s.pip : null, c.kind === 'update' ? s.update : null]);
   if (key === drawnContext) return;
   drawnContext = key;
   if (!c.kind) { box.replaceChildren(); contextOwner = ''; return; }
@@ -265,6 +269,40 @@ function drawContext(s) {
     nodes.push(button(g.collapsed ? 'Mostrar abas' : 'Recolher', () => send('group-toggle', g.id)));
     nodes.push(button('Desagrupar', () => send('group-ungroup', g.id)));
     nodes.push(button('Fechar grupo', () => send('group-close', g.id)));
+  }
+  if (c.kind === 'update') {
+    const u = s.update;
+    const text = u.phase === 'downloading' ? 'Baixando o Pluma ' + u.version + '…'
+      : u.phase === 'ready' ? 'Pluma ' + u.version + ' pronto. Reinicie para atualizar.'
+      : 'Pluma ' + u.version + ' disponível.';
+    const title = el('span', { class: 'ctx-title' }, u.note && u.phase === 'available' && /Não consegui/.test(u.note) ? u.note : text);
+    title.style.maxWidth = 'none';
+    title.title = u.preview || '';
+    nodes.push(title);
+    if (u.phase === 'available') nodes.push(button('Atualizar agora', () => send('update-now')));
+    if (u.phase === 'ready') nodes.push(button('Reiniciar agora', () => send('update-restart')));
+    nodes.push(button('O que muda', () => send('update-notes')));
+    nodes.push(button('Depois', () => send('update-later')));
+  }
+  if (c.kind === 'pip') {
+    const p = s.pip;
+    if (p.phase === 'scan') {
+      nodes.push(el('span', { class: 'ctx-title' }, 'Procurando vídeos nesta página…'));
+    } else if (p.phase === 'choose') {
+      nodes.push(el('span', { class: 'ctx-title' }, 'Qual vídeo deixar flutuando?'));
+      for (const v of p.items) {
+        const name = v.title || v.host || 'Vídeo ' + (v.n + 1);
+        const label = (v.on ? '▶ ' : '⏸ ') + name + ' · ' + v.w + '×' + v.h + (v.pip ? ' · flutuando' : '');
+        const chip = button(label, () => send('pip-pick', v.n));
+        chip.classList.add('chip-video');
+        chip.title = label;
+        nodes.push(chip);
+      }
+    } else {
+      const note = el('span', { class: 'ctx-title', role: 'status' }, p.note);
+      note.style.maxWidth = 'none';
+      nodes.push(note);
+    }
   }
   nodes.push(el('span', { class: 'grow' }));
   const closeButton = el('button', { class: 'icon', type: 'button', title: 'Fechar (Esc)', 'aria-label': 'Fechar as opções' });
@@ -499,6 +537,34 @@ function defaultButton(s) {
   return button;
 }
 
+function updateHelp(s) {
+  const u = s.update;
+  const parts = ['Você está na versão ' + u.current + '.'];
+  if (u.note) parts.push(u.note);
+  if (u.version && (u.phase === 'available' || u.phase === 'ready') && u.preview) parts.push('Novidades: ' + u.preview);
+  return parts.join(' ');
+}
+
+function updateControls(s) {
+  const u = s.update;
+  const box = el('div', { class: 'btns' });
+  const main = el('button', { class: 'btn', id: 'update-main' });
+  if (u.phase === 'available') { main.textContent = 'Atualizar agora'; main.onclick = () => send('update-now'); }
+  else if (u.phase === 'ready') { main.textContent = 'Reiniciar agora'; main.onclick = () => send('update-restart'); }
+  else if (u.phase === 'downloading') { main.textContent = 'Baixando…'; main.disabled = true; }
+  else if (u.phase === 'checking') { main.textContent = 'Procurando…'; main.disabled = true; }
+  else { main.textContent = 'Procurar agora'; main.onclick = () => send('update-check'); }
+  const news = el('button', { class: 'btn', id: 'update-news' }, 'Ver novidades');
+  news.onclick = () => send('update-news');
+  box.append(main, news);
+  if (u.version && (u.phase === 'available' || u.phase === 'ready')) {
+    const notes = el('button', { class: 'btn', id: 'update-notes' }, 'O que muda');
+    notes.onclick = () => send('update-notes');
+    box.append(notes);
+  }
+  return box;
+}
+
 function installButton() {
   const button = el('button', { class: 'btn', id: 'install-self' }, 'Instalar');
   button.onclick = () => send('install-self');
@@ -576,6 +642,29 @@ function extensionsPanel(s) {
   return box;
 }
 
+function extensionsPage(page, s) {
+  const head = el('div', { class: 'head' });
+  const close = el('button', { class: 'btn' }, 'Fechar');
+  close.onclick = () => send('panel', 'none');
+  head.append(el('h1', {}, 'Extensões'), close);
+  page.append(head);
+  if (!s.extensions) {
+    page.append(
+      el('p', { class: 'notice', id: 'ext-off', role: 'status' },
+        'As extensões do Chrome estão desligadas. Ligue abaixo, feche e abra o Pluma de novo, e depois instale as que quiser. O Pluma carrega extensões que agem dentro das páginas (tema escuro, utilitários de site, scripts); os ícones próprios delas não aparecem na barra do Pluma: use o botão Extensões (quebra-cabeça) da barra, onde ficam a lista, as opções e a janelinha de cada uma.'),
+      setting('Extensões do Chrome (experimental)', 'Instale só extensões em que você confia: elas podem ler o que você faz nos sites',
+        checkbox('extensions', s.extensions, v => send('extensions', v ? '1' : '0'))));
+    return;
+  }
+  if (!s.extStarted) {
+    page.append(el('p', { class: 'notice', id: 'ext-restart', role: 'status' },
+      'Quase lá: feche e abra o Pluma de novo para as extensões começarem a agir.'));
+  }
+  page.append(extensionsPanel(s),
+    setting('Extensões do Chrome (experimental)', 'Desligue aqui para o Pluma não carregar nenhuma extensão na próxima abertura',
+      checkbox('extensions', s.extensions, v => send('extensions', v ? '1' : '0'))));
+}
+
 function defaultHelp(s) {
   if (s.defaultState === 2) return 'Links de outros programas e páginas salvas (.html) abrem no Pluma.';
   return s.defaultNote || (s.defaultState === 1
@@ -599,6 +688,9 @@ function settingsPage(page, s) {
   ]) shortcuts.append(el('dt', {}, keys), el('dd', {}, what));
   page.append(
     head,
+    setting('Atualizações do Pluma', updateHelp(s), updateControls(s)),
+    setting('Procurar e baixar versões novas sozinho', 'Confere no GitHub de tempos em tempos, baixa a versão nova e mostra o que mudou. A troca acontece quando você reinicia o Pluma',
+      checkbox('auto-update', s.autoUpdate, v => send('auto-update', v ? '1' : '0'))),
     setting('Bloqueador de anúncios', s.rules.toLocaleString('pt-BR') + ' regras carregadas',
       checkbox('adblock', s.adblock, () => send('adblock'))),
     setting('Atualizar as listas de bloqueio sozinho', 'A cada 3 dias, com o navegador aberto; vale na próxima vez que o Pluma abrir',
@@ -608,13 +700,23 @@ function settingsPage(page, s) {
     setting('Navegador padrão', defaultHelp(s), defaultButton(s)),
     setting('Bloquear notificações de sites', 'Recusa sozinho os pedidos "permitir notificações": a origem de muitos anúncios falsos e golpes',
       checkbox('block-notifications', s.blockNotifications, v => send('notifications', v ? '1' : '0'))),
+    setting('Bloquear janelas que abrem sozinhas', 'Só deixa uma janela abrir se você clicou de verdade num botão ou link. Barra o "clique em qualquer lugar" e os pop-ups escondidos. Se um site legítimo não abrir uma janela, desligue o bloqueador só nele (escudo na barra)',
+      checkbox('popup-guard', s.popupGuard, v => send('popup-guard', v ? '1' : '0'))),
+    setting('Listas extras contra incômodos', 'Avisos de cookies, pedidos de notificação, janelas de "assine" e mais rastreadores. Baixa listas a mais e pode deixar a abertura das páginas um pouco mais lenta',
+      checkbox('extra-lists', s.extraLists, v => send('extra-lists', v ? '1' : '0'))),
+    setting('Limpar rastros dos endereços', 'Tira "utm_", "fbclid", "gclid" e parecidos do endereço (o que você vê e o que a página enxerga); o site continua abrindo igual',
+      checkbox('strip-tracking', s.stripTracking, v => send('strip-tracking', v ? '1' : '0'))),
+    setting('Só HTTPS', 'Abre sempre a versão segura dos sites e avisa antes de abrir um que não tem. Não mexe em endereços da sua rede (localhost, roteador)',
+      checkbox('https-only', s.httpsOnly, v => send('https-only', v ? '1' : '0'))),
+    setting('Apagar cookies e histórico ao abrir de novo', 'Na próxima abertura, apaga cookies, dados dos sites e o histórico (senhas salvas e favoritos ficam). Você sai de todos os sites',
+      checkbox('clear-on-exit', s.clearOnExit, v => send('clear-on-exit', v ? '1' : '0'))),
     setting('Elementos que você bloqueou',
       s.myFilters === 0
         ? 'Nenhum ainda. Use o botão de seleção na barra (ao lado do escudo) para esconder um anúncio com um clique'
         : s.myFilters + (s.myFilters === 1 ? ' regra guardada' : ' regras guardadas') + ' com o botão "Bloquear elemento"',
       myFiltersControls(s)),
     setting('Extensões do Chrome (experimental)',
-      'Carrega extensões que agem dentro das páginas (tema escuro, utilitários de site, scripts). Os botões e janelinhas delas não aparecem na barra do Pluma. Vale na próxima vez que o Pluma abrir. Instale só extensões em que você confia: elas podem ler o que você faz nos sites',
+      'Carrega extensões que agem dentro das páginas (tema escuro, utilitários de site, scripts). Os ícones próprios delas não aparecem na barra do Pluma: use o botão Extensões da barra para ver a lista, as opções e a janelinha de cada uma. Vale na próxima vez que o Pluma abrir. Instale só extensões em que você confia: elas podem ler o que você faz nos sites',
       checkbox('extensions', s.extensions, v => send('extensions', v ? '1' : '0'))),
     ...(s.extensions ? [extensionsPanel(s)] : []),
     setting('Abas na vertical', 'Coluna de abas à esquerda, em vez de em cima',
@@ -639,7 +741,7 @@ function drawPanel(s) {
   $('panel').hidden = !s.panel;
   // Downloads muda o tempo todo: a página é montada uma vez e depois só atualizada no lugar.
   const key = s.panel === 'downloads' ? 'downloads'
-    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep, s.askDownload, s.notice, s.autoLists, s.listsBusy, s.listsNote, s.rules, s.vertical, s.blockNotifications, s.lowMemory, s.defaultState, s.defaultBusy, s.defaultNote, s.myFilters, s.extensions, s.extBusy, s.extNote, s.extList]) : '';
+    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep, s.askDownload, s.notice, s.autoLists, s.listsBusy, s.listsNote, s.rules, s.vertical, s.blockNotifications, s.popupGuard, s.extraLists, s.stripTracking, s.httpsOnly, s.clearOnExit, s.autoUpdate, s.lowMemory, s.defaultState, s.defaultBusy, s.defaultNote, s.myFilters, s.extensions, s.extStarted, s.extBusy, s.extNote, s.extList, s.update]) : '';
   if (key !== drawnPanel) {
     drawnPanel = key;
     downloadsView = null;
@@ -647,6 +749,7 @@ function drawPanel(s) {
     const page = el('div', { class: 'page' });
     if (s.panel === 'settings') settingsPage(page, s);
     else if (s.panel === 'downloads') downloadsPage(page);
+    else if (s.panel === 'extensions') extensionsPage(page, s);
     else listPage(page, s);
     $('panel').replaceChildren(page);
   }
@@ -674,6 +777,8 @@ window.Pluma = {
       : 'Bloqueador desligado neste site. Clique para ligar.';
     $('count').textContent = !on ? 'off' : s.blocked > 999 ? '999+' : s.blocked || '';
     for (const name of ['history', 'bookmarks', 'downloads', 'settings']) $(name).classList.toggle('on', s.panel === name);
+    $('ext-button').classList.toggle('on', s.panel === 'extensions');
+    $('ext-button').title = s.extensions ? 'Extensões' : 'Extensões (desligadas)';
     $('dlcount').textContent = s.dlActive || '';
     $('downloads').classList.toggle('busy', s.dlActive > 0);
     $('downloads').title = s.dlActive > 0
@@ -681,6 +786,10 @@ window.Pluma = {
       : 'Downloads (Ctrl+J)';
     drawFind(s);
     drawContext(s);
+    $('reader').disabled = !/^(https?|file):/.test(s.url);
+    $('pip').disabled = !/^(https?|file):/.test(s.url);
+    $('pip').classList.toggle('on', s.context.kind === 'pip');
+    $('pip').setAttribute('aria-pressed', String(s.context.kind === 'pip'));
     $('pick').disabled = !/^https?:/.test(s.url);
     $('pick').classList.toggle('on', s.picking);
     $('pick').setAttribute('aria-pressed', String(s.picking));
@@ -705,7 +814,7 @@ window.Pluma = {
 };
 
 $('new').onclick = () => send('new');
-for (const name of ['back', 'forward', 'reload', 'home', 'shield', 'pick']) $(name).onclick = () => send(name);
+for (const name of ['back', 'forward', 'reload', 'home', 'shield', 'pick', 'reader', 'pip']) $(name).onclick = () => send(name);
 $('star').onclick = () => send('bookmark');
 $('split').onclick = () => send('split');
 $('zoom').onclick = () => send('zoom', 'reset');
@@ -719,6 +828,7 @@ $('find-prev').onclick = () => send('find-prev');
 $('find-case').onclick = () => send('find-case', state && state.find.case ? '0' : '1');
 $('find-close').onclick = () => send('find-close');
 for (const name of ['history', 'bookmarks', 'downloads', 'settings']) $(name).onclick = () => send('panel', name);
+$('ext-button').onclick = () => send('panel', 'extensions');
 $('strip').ondblclick = event => { if (event.target.id === 'strip') send('new'); };
 
 $('go').onsubmit = event => {

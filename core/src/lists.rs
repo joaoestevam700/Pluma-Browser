@@ -4,6 +4,7 @@
 //! está velha e como saber se o arquivo baixado parece mesmo uma lista (e não uma página de
 //! erro). Quem baixa de verdade é `app/src/updater.rs`.
 
+#[derive(Clone, Copy)]
 pub struct Source {
     /// Nome do arquivo na pasta "listas".
     pub file: &'static str,
@@ -42,6 +43,42 @@ pub const SOURCES: [Source; 7] = [
         url: "https://ublockorigin.github.io/uAssets/filters/badware.txt",
     },
 ];
+
+/// Listas só de incômodos (avisos de cookies, pedidos de notificação, janelas de "assine"). Só
+/// são baixadas e usadas se o usuário ligar "Listas extras".
+pub const EXTRA_SOURCES: [Source; 4] = [
+    Source {
+        file: "fanboy-cookiemonster.txt",
+        url: "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
+    },
+    Source {
+        file: "fanboy-annoyance.txt",
+        url: "https://secure.fanboy.co.nz/fanboy-annoyance.txt",
+    },
+    Source {
+        file: "ublock-annoyances.txt",
+        url: "https://ublockorigin.github.io/uAssets/filters/annoyances.txt",
+    },
+    Source {
+        file: "ublock-privacy.txt",
+        url: "https://ublockorigin.github.io/uAssets/filters/privacy.txt",
+    },
+];
+
+/// As listas que valem agora: as de sempre e, se o usuário quiser, as extras.
+pub fn active_sources(extra: bool) -> Vec<Source> {
+    let mut all = SOURCES.to_vec();
+    if extra {
+        all.extend(EXTRA_SOURCES);
+    }
+    all
+}
+
+/// O arquivo é de uma lista extra? (Os arquivos ficam na pasta mesmo com a opção desligada;
+/// só não entram no bloqueador.)
+pub fn is_extra(file: &str) -> bool {
+    EXTRA_SOURCES.iter().any(|s| s.file.eq_ignore_ascii_case(file))
+}
 
 /// Uma lista com mais de 3 dias é baixada de novo.
 pub const MAX_AGE_SECS: u64 = 3 * 24 * 60 * 60;
@@ -100,5 +137,19 @@ mod tests {
         }
         // o nome não pode colidir com o da lista que já vem dentro do programa
         assert!(!files.contains("basico.txt"));
+    }
+
+    #[test]
+    fn extra_lists_are_separate_and_optional() {
+        let mut files: std::collections::HashSet<&str> = SOURCES.iter().map(|s| s.file).collect();
+        for s in EXTRA_SOURCES {
+            assert!(s.url.starts_with("https://"), "{}", s.url);
+            assert!(s.file.ends_with(".txt") && !s.file.contains(['/', '\\']));
+            assert!(files.insert(s.file), "{} repetido", s.file);
+            assert!(is_extra(s.file));
+        }
+        assert!(!is_extra("easylist.txt") && !is_extra("basico.txt"));
+        assert_eq!(active_sources(false).len(), SOURCES.len());
+        assert_eq!(active_sources(true).len(), SOURCES.len() + EXTRA_SOURCES.len());
     }
 }

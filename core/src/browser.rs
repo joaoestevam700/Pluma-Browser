@@ -4,6 +4,7 @@
 //! executar: criar uma página, carregar um endereço, redesenhar a barra, etc.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::downloads::{file_name, Download, DownloadState, Saved};
@@ -11,14 +12,21 @@ use crate::import;
 use crate::extensions;
 use crate::instance;
 use crate::picker;
+use crate::pip;
+use crate::privacy;
 use crate::shield::Shield;
 use crate::store::{Entry, Store};
 use crate::text::{html, json};
 use crate::url;
 use crate::zoom;
 
+pub mod floating;
+pub mod reading;
 pub mod groups;
+pub mod updating;
 pub mod view;
+use floating::PipState;
+use updating::UpdateState;
 use groups::{Context, Group};
 
 pub type Id = u32;
@@ -91,6 +99,7 @@ pub enum Panel {
     Bookmarks,
     Downloads,
     Settings,
+    Extensions,
 }
 
 impl Panel {
@@ -101,6 +110,7 @@ impl Panel {
             Panel::Bookmarks => "bookmarks",
             Panel::Downloads => "downloads",
             Panel::Settings => "settings",
+            Panel::Extensions => "extensions",
         }
     }
 }
@@ -162,8 +172,23 @@ pub enum Effect {
     ExtensionOpen { dir: String, page: String },
     /// Mostrar a pasta das extensões no Explorador de Arquivos.
     ExtensionsFolder,
+    /// Mostrar uma página de aviso (feita pelo próprio Pluma) no lugar do que a aba tentou abrir.
+    ShowPage { id: Id, html: String },
     /// Rodar o script do "Bloquear elemento" na página.
     PickElement { id: Id, script: String },
+    /// Rodar um script pedido pelo próprio Pluma na página (modo leitura, impressão).
+    PageScript { id: Id, script: String },
+    /// Procurar no GitHub se existe uma versão nova do Pluma (`manual`: pedido pela pessoa).
+    UpdateCheck { manual: bool },
+    /// Baixar e conferir a versão nova, deixando-a pronta para entrar.
+    UpdateDownload(crate::update::Release),
+    /// Trocar o programa pela versão baixada e abrir de novo.
+    UpdateRestart,
+    /// Rodar na página um pedido do botão de imagem sobre imagem (procurar, escolher, plano B).
+    PipScript { id: Id, script: String },
+    /// Fazer um clique de verdade neste ponto da página (pixels da página): é o que deixa o
+    /// Chromium aceitar o vídeo flutuante.
+    PipClick { id: Id, x: f64, y: f64 },
     /// Refazer o bloqueador do zero (listas + regras do usuário), depois de apagar regras.
     ReloadEngine,
     SetZoom { id: Id, percent: u32 },
@@ -206,10 +231,19 @@ pub struct Browser {
     pub default_note: String,
     /// "Bloquear elemento" em andamento: aba e senha da conversa com a página.
     pub picking: Option<(Id, String)>,
+    /// Botão de imagem sobre imagem em andamento.
+    pub pip: PipState,
+    /// Atualização do próprio Pluma.
+    pub update: UpdateState,
     /// Extensões instaladas (lidas da pasta `extensoes`).
     pub ext_list: Vec<extensions::Info>,
     pub ext_busy: bool,
     pub ext_note: String,
+    /// As extensões estavam ligadas quando o Pluma abriu: só nesse caso o motor das páginas
+    /// carrega as extensões (mudar a opção vale na próxima abertura).
+    pub ext_started: bool,
+    /// Abas que o modo "só HTTPS" mandou para a versão segura: endereço https e o http de origem.
+    upgraded: HashMap<Id, (String, String)>,
     /// Resultado da última atualização das listas (aparece nas configurações).
     pub lists_note: String,
     pub groups: Vec<Group>,
@@ -243,11 +277,21 @@ pub fn is_web(url: &str) -> bool {
 
 impl Browser {
     pub fn new(store: Store, shield: Shield) -> Browser {
+        let mut store = store;
+        // "Apagar ao fechar": o histórico some na próxima abertura (os cookies, a janela apaga antes de abrir o motor).
+        if store.config.clear_on_exit && !store.history.is_empty() {
+            store.history.clear();
+            store.history_changed = true;
+        }
         let mut shield = shield;
         shield.enabled = store.config.adblock;
         shield.allowed = store.config.allowed.clone();
+        shield.popups = store.config.popup_guard;
+        shield.notifications = store.config.block_notifications;
+        shield.strip_tracking = store.config.strip_tracking;
         shield.engine.add_list(&store.my_filters_text(), false);
         let ext_list = store.dir().map(extensions::scan).unwrap_or_default();
+        let ext_started = store.config.extensions;
         let downloads: Vec<Download> = store
             .load_downloads()
             .into_iter()
@@ -284,9 +328,13 @@ impl Browser {
             default_busy: false,
             default_note: String::new(),
             picking: None,
+            pip: PipState::default(),
+            update: UpdateState::default(),
             ext_list,
             ext_busy: false,
             ext_note: String::new(),
+            ext_started,
+            upgraded: HashMap::new(),
             lists_note: String::new(),
             groups: Vec::new(),
             next_group: 1,
@@ -364,8 +412,29 @@ impl Browser {
     }
 
     fn open_tab(&mut self, url: &str, private: bool, now: u64) -> Vec<Effect> {
-        let id = self.push_tab(url, "", private);
+        let (url, original) = self.cleaned(url);
+        let id = self.push_tab(&url, "", private);
+        if let Some(original) = original {
+            self.upgraded.insert(id, (url.clone(), original));
+        }
         self.activate(id, now)
+    }
+
+    /// O endereço depois da limpeza de rastros e do modo "só HTTPS" (se ligados). Devolve também
+    /// o endereço `http://` de origem quando ele foi trocado pelo seguro.
+    fn cleaned(&self, address: &str) -> (String, Option<String>) {
+        let mut address = address.to_string();
+        if self.store.config.strip_tracking {
+            if let Some(clean) = privacy::strip_tracking(&address) {
+                address = clean;
+            }
+        }
+        if self.store.config.https_only {
+            if let Some(secure) = privacy::upgrade_https(&address) {
+                return (secure, Some(address));
+            }
+        }
+        (address, None)
     }
 
     fn activate(&mut self, id: Id, now: u64) -> Vec<Effect> {
@@ -386,7 +455,13 @@ impl Browser {
         self.active = id;
         self.panel = Panel::Closed;
         self.video_fullscreen = false;
-        self.context = Context::None;
+        // a faixa de atualização acompanha a pessoa de aba em aba
+        if self.context != Context::Update {
+            self.context = Context::None;
+        }
+        if self.pip.tab != id {
+            self.pip = PipState::default();
+        }
         self.expand_group_of(id);
         if let Some(t) = self.tab_mut(id) {
             if !t.awake {
@@ -465,6 +540,11 @@ impl Browser {
         let id = self.active;
         self.panel = Panel::Closed;
         let mut effects = self.end_find(id);
+        let (target, original) = self.cleaned(&target);
+        match original {
+            Some(original) => self.upgraded.insert(id, (target.clone(), original)),
+            None => self.upgraded.remove(&id),
+        };
         let Some(tab) = self.tab_mut(id) else {
             return Vec::new();
         };
@@ -834,6 +914,9 @@ impl Browser {
     /// Mensagem que a página mandou (pelo canal do WebView2). Só vale se for do
     /// "Bloquear elemento" que está em andamento nessa mesma aba, com a senha certa.
     pub fn page_message(&mut self, id: Id, body: &str) -> Vec<Effect> {
+        if pip::is_candidate(body) {
+            return self.pip_message(id, body);
+        }
         let Some((token, selector)) = picker::parse_message(body) else {
             return Vec::new();
         };
@@ -886,6 +969,9 @@ impl Browser {
         let mut shield = self.shield.borrow_mut();
         shield.enabled = self.store.config.adblock;
         shield.allowed = self.store.config.allowed.clone();
+        shield.popups = self.store.config.popup_guard;
+        shield.notifications = self.store.config.block_notifications;
+        shield.strip_tracking = self.store.config.strip_tracking;
     }
 
     fn reload_active(&self) -> Vec<Effect> {
@@ -1058,6 +1144,7 @@ impl Browser {
                     "bookmarks" => Panel::Bookmarks,
                     "downloads" => Panel::Downloads,
                     "settings" => Panel::Settings,
+                    "extensions" => Panel::Extensions,
                     _ => Panel::Closed,
                 };
                 self.panel = if self.panel == wanted {
@@ -1116,7 +1203,43 @@ impl Browser {
             "notifications" => {
                 self.store.config.block_notifications = arg != "0";
                 self.save_config();
+                vec![Effect::RefreshScriptlets, Effect::Render]
+            }
+            "strip-tracking" => {
+                self.store.config.strip_tracking = arg != "0";
+                self.save_config();
+                vec![Effect::RefreshScriptlets, Effect::Render]
+            }
+            "https-only" => {
+                self.store.config.https_only = arg == "1";
+                self.save_config();
                 vec![Effect::Render]
+            }
+            "clear-on-exit" => {
+                self.store.config.clear_on_exit = arg == "1";
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "auto-update" => {
+                self.store.config.auto_update = arg != "0";
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "extra-lists" => {
+                let on = arg == "1";
+                self.store.config.extra_lists = on;
+                self.save_config();
+                if !on {
+                    return vec![Effect::ReloadEngine, Effect::Render];
+                }
+                self.lists_busy = true;
+                self.lists_note = "Baixando as listas extras…".to_string();
+                vec![Effect::ReloadEngine, Effect::UpdateLists, Effect::Render]
+            }
+            "popup-guard" => {
+                self.store.config.popup_guard = arg != "0";
+                self.save_config();
+                vec![Effect::RefreshScriptlets, Effect::Render]
             }
             "low-memory" => {
                 self.store.config.low_memory = arg == "1";
@@ -1133,6 +1256,16 @@ impl Browser {
             }
             "install-self" => vec![Effect::InstallSelf],
             "pick" => self.start_pick(),
+            "pip" => self.pip_toggle(),
+            "reader" => self.reader_toggle(),
+            "print" => self.print_page(),
+            "pip-pick" => self.pip_pick(arg),
+            "update-check" => self.update_check_now(),
+            "update-now" => self.update_download(),
+            "update-restart" => self.update_restart(),
+            "update-later" => self.update_later(),
+            "update-news" => self.update_news(now),
+            "update-notes" => self.update_notes(now),
             "extensions" | "ext-add-file" | "ext-add-store" | "ext-folder" | "ext-enable"
             | "ext-remove" | "ext-open" => self.extension_command(name, arg),
             "my-filters-undo" | "my-filters-clear" => {
@@ -1349,9 +1482,13 @@ impl Browser {
 
     /// A página principal começou a ir para `url` (clique, redirecionamento, etc).
     pub fn navigating(&mut self, id: Id, url: &str) -> Vec<Effect> {
+        if self.upgraded.get(&id).is_some_and(|(secure, _)| secure != url) {
+            self.upgraded.remove(&id);
+        }
         if self.picking.as_ref().is_some_and(|(tab, _)| *tab == id) {
             self.picking = None;
         }
+        self.pip_leave(id);
         let wanted = self.store.zoom_for(&url::host(url));
         match self.tab_mut(id) {
             Some(t) if is_web(url) => {
@@ -1376,6 +1513,65 @@ impl Browser {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Uma página tentou ir para um endereço `http://` e o modo "só HTTPS" mandou abrir o
+    /// `https://` no lugar (a janela cancelou o pedido original).
+    pub fn retarget(&mut self, id: Id, secure: &str) -> Vec<Effect> {
+        let Some(rest) = secure.strip_prefix("https://") else {
+            return Vec::new();
+        };
+        if !self.store.config.https_only || self.tab(id).is_none() {
+            return Vec::new();
+        }
+        let original = format!("http://{rest}");
+        self.upgraded.insert(id, (secure.to_string(), original));
+        let Some(tab) = self.tab_mut(id) else {
+            return Vec::new();
+        };
+        if !tab.loading {
+            tab.previous = tab.url.clone();
+            tab.previous_title = tab.title.clone();
+        }
+        tab.title = url::host(secure);
+        tab.url = secure.to_string();
+        tab.loading = true;
+        vec![
+            Effect::Load {
+                id,
+                url: secure.to_string(),
+            },
+            Effect::Render,
+        ]
+    }
+
+    /// A página principal terminou de carregar (`ok`) ou falhou. Se era uma versão segura que o
+    /// modo "só HTTPS" escolheu e ela falhou, a aba mostra o aviso com a opção de abrir sem segurança.
+    pub fn navigation_done(&mut self, id: Id, ok: bool) -> Vec<Effect> {
+        let Some((secure, plain)) = self.upgraded.get(&id).cloned() else {
+            return Vec::new();
+        };
+        if ok {
+            self.upgraded.remove(&id);
+            return Vec::new();
+        }
+        self.upgraded.remove(&id);
+        let Some(tab) = self.tab_mut(id) else {
+            return Vec::new();
+        };
+        if tab.url != secure {
+            return Vec::new();
+        }
+        tab.loading = false;
+        let host = url::host(&secure);
+        tab.title = host.clone();
+        vec![
+            Effect::ShowPage {
+                id,
+                html: privacy::insecure_notice(&plain, &host),
+            },
+            Effect::Render,
+        ]
     }
 
     pub fn started(&mut self, id: Id) -> Vec<Effect> {
@@ -1612,7 +1808,7 @@ impl Browser {
             "{{\"tabs\":[{}],\"active\":{},\"url\":{},\"canBack\":{},\"canForward\":{},\
              \"loading\":{},\"private\":{},\"blocked\":{},\"shieldOn\":{},\"adblock\":{},\
              \"bookmarked\":{},\"panel\":{},\"items\":[{}],\"search\":{},\"engines\":[{}],\
-             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{},\"askDownload\":{},\"find\":{{\"open\":{},\"text\":{},\"case\":{},\"index\":{},\"count\":{}}},\"zoom\":{},\"notice\":{},\"autoLists\":{},\"listsBusy\":{},\"listsNote\":{},\"groups\":[{}],\"context\":{},\"vertical\":{},\"split\":[{}],\"blockNotifications\":{},\"lowMemory\":{},\"defaultState\":{},\"defaultBusy\":{},\"defaultNote\":{},\"myFilters\":{},\"picking\":{},\"extensions\":{},\"extBusy\":{},\"extNote\":{},\"extList\":[{}]}}",
+             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{},\"askDownload\":{},\"find\":{{\"open\":{},\"text\":{},\"case\":{},\"index\":{},\"count\":{}}},\"zoom\":{},\"notice\":{},\"autoLists\":{},\"listsBusy\":{},\"listsNote\":{},\"groups\":[{}],\"context\":{},\"vertical\":{},\"split\":[{}],\"blockNotifications\":{},\"popupGuard\":{},\"stripTracking\":{},\"httpsOnly\":{},\"clearOnExit\":{},\"extraLists\":{},\"autoUpdate\":{},\"lowMemory\":{},\"defaultState\":{},\"defaultBusy\":{},\"defaultNote\":{},\"myFilters\":{},\"picking\":{},\"extensions\":{},\"extStarted\":{},\"extBusy\":{},\"extNote\":{},\"extList\":[{}],\"pip\":{},\"update\":{}}}",
             tabs.join(","),
             self.active,
             json(url),
@@ -1649,6 +1845,12 @@ impl Browser {
             config.vertical_tabs,
             self.split.map_or(String::new(), |(l, r)| format!("{l},{r}")),
             config.block_notifications,
+            config.popup_guard,
+            config.strip_tracking,
+            config.https_only,
+            config.clear_on_exit,
+            config.extra_lists,
+            config.auto_update,
             config.low_memory,
             self.default_state,
             self.default_busy,
@@ -1656,9 +1858,12 @@ impl Browser {
             self.store.my_filters.len(),
             self.picking.is_some(),
             config.extensions,
+            self.ext_started,
             self.ext_busy,
             json(&self.ext_note),
             ext_list.join(","),
+            self.pip.json(),
+            self.update.json(),
         )
     }
 
@@ -2946,5 +3151,144 @@ mod tests {
         assert!(fx.contains(&Effect::Load { id: b.active, url: url.clone() }));
         assert_eq!(b.tab(b.active).unwrap().url, url);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- privacidade, janelas e painel de extensões -----
+
+    fn loads(effects: &[Effect]) -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Load { url, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tracking_is_cleaned_from_typed_and_opened_addresses_unless_turned_off() {
+        let mut b = started();
+        let fx = b.command("go\thttps://loja.com/p?id=3&utm_source=x&fbclid=y", 1);
+        assert_eq!(loads(&fx), vec!["https://loja.com/p?id=3"]);
+        assert_eq!(b.tab(b.active).unwrap().url, "https://loja.com/p?id=3");
+        // link vindo de outro programa, em aba nova
+        let fx = b.open_external("https://loja.com/?gclid=1", 2);
+        assert_eq!(loads(&fx), vec!["https://loja.com/"]);
+        // desligado: o endereço fica como veio
+        assert!(b.command("strip-tracking\t0", 3).contains(&Effect::RefreshScriptlets));
+        assert!(!b.store.config.strip_tracking && !b.shield.borrow().strip_tracking);
+        let fx = b.command("go\thttps://loja.com/p?utm_source=x", 4);
+        assert_eq!(loads(&fx), vec!["https://loja.com/p?utm_source=x"]);
+        assert!(b.state_json().contains("\"stripTracking\":false"));
+    }
+
+    #[test]
+    fn https_only_upgrades_and_offers_the_plain_site_only_after_a_failure() {
+        let mut b = started();
+        let tab = b.active;
+        // desligado (padrão): nada muda
+        assert_eq!(loads(&b.command("go\thttp://exemplo.com.br/a", 1)), vec!["http://exemplo.com.br/a"]);
+        b.command("https-only\t1", 2);
+        assert!(b.state_json().contains("\"httpsOnly\":true"));
+        let fx = b.command("go\thttp://exemplo.com.br/a?x=1", 3);
+        assert_eq!(loads(&fx), vec!["https://exemplo.com.br/a?x=1"]);
+        // a rede local nunca é trocada
+        assert_eq!(loads(&b.command("go\thttp://localhost:3000/", 4)), vec!["http://localhost:3000/"]);
+        assert_eq!(loads(&b.command("go\thttp://192.168.0.1/", 4)), vec!["http://192.168.0.1/"]);
+        // deu certo: nada a mostrar
+        b.command("go\thttp://exemplo.com.br/", 5);
+        assert!(b.navigation_done(tab, true).is_empty());
+        assert!(b.navigation_done(tab, false).is_empty(), "o registro foi apagado pelo sucesso");
+        // falhou: aviso com o link para a versão sem segurança
+        b.command("go\thttp://sem-https.com.br/p", 6);
+        let fx = b.navigation_done(tab, false);
+        let page = fx.iter().find_map(|e| match e {
+            Effect::ShowPage { id, html } if *id == tab => Some(html.clone()),
+            _ => None,
+        });
+        let page = page.expect("aviso");
+        assert!(page.contains("http://sem-https.com.br/p#pluma-http"));
+        assert!(!b.tab(tab).unwrap().loading);
+        assert!(b.navigation_done(tab, false).is_empty(), "o aviso aparece uma vez");
+        // outra navegação cancela a lembrança do aviso
+        b.command("go\thttp://outro.com.br/", 7);
+        b.navigating(tab, "https://novo.com.br/");
+        assert!(b.navigation_done(tab, false).is_empty());
+    }
+
+    #[test]
+    fn links_inside_pages_are_retargeted_only_in_https_only_mode() {
+        let mut b = started();
+        let tab = b.active;
+        assert!(b.retarget(tab, "https://a.com/x").is_empty(), "modo desligado");
+        b.command("https-only\t1", 1);
+        assert!(b.retarget(tab, "http://a.com/x").is_empty(), "só endereços https");
+        assert!(b.retarget(99, "https://a.com/x").is_empty(), "aba que não existe");
+        let fx = b.retarget(tab, "https://a.com/x");
+        assert_eq!(loads(&fx), vec!["https://a.com/x"]);
+        assert_eq!(b.tab(tab).unwrap().url, "https://a.com/x");
+        assert!(b.navigation_done(tab, false).iter().any(|e| matches!(e, Effect::ShowPage { .. })));
+    }
+
+    #[test]
+    fn popup_and_privacy_switches_are_saved_and_refresh_the_page_scripts() {
+        let mut b = started();
+        assert!(b.store.config.popup_guard && b.store.config.strip_tracking && !b.store.config.https_only);
+        assert!(b.command("popup-guard\t0", 1).contains(&Effect::RefreshScriptlets));
+        assert!(!b.store.config.popup_guard && !b.shield.borrow().popups);
+        assert!(b.command("notifications\t0", 2).contains(&Effect::RefreshScriptlets));
+        assert!(!b.shield.borrow().notifications);
+        b.command("clear-on-exit\t1", 3);
+        b.command("auto-update\t0", 4);
+        let json = b.state_json();
+        for needle in ["\"popupGuard\":false", "\"clearOnExit\":true", "\"autoUpdate\":false", "\"extraLists\":false"] {
+            assert!(json.contains(needle), "{needle}");
+        }
+        let saved = b.store.config.serialize();
+        let again = crate::store::Config::parse(&saved);
+        assert_eq!(again, b.store.config);
+    }
+
+    #[test]
+    fn extra_lists_download_when_turned_on_and_just_reload_when_turned_off() {
+        let mut b = started();
+        let fx = b.command("extra-lists\t1", 1);
+        assert_eq!(fx, vec![Effect::ReloadEngine, Effect::UpdateLists, Effect::Render]);
+        assert!(b.store.config.extra_lists && b.lists_busy);
+        assert!(b.lists_note.contains("extras"));
+        b.lists_done(2, 0, 100, true);
+        let fx = b.command("extra-lists\t0", 2);
+        assert_eq!(fx, vec![Effect::ReloadEngine, Effect::Render]);
+        assert!(!b.store.config.extra_lists);
+    }
+
+    #[test]
+    fn history_is_wiped_on_start_when_clear_on_exit_is_on() {
+        let mut store = Store::in_memory();
+        store.add_history("https://a.com/", "A");
+        let keep = Browser::new(store, Shield::new(Engine::new()));
+        assert_eq!(keep.store.history.len(), 1);
+        let mut store = Store::in_memory();
+        store.add_history("https://a.com/", "A");
+        store.config.clear_on_exit = true;
+        let wiped = Browser::new(store, Shield::new(Engine::new()));
+        assert!(wiped.store.history.is_empty() && wiped.store.history_changed);
+    }
+
+    #[test]
+    fn extensions_have_their_own_panel_opened_from_the_toolbar() {
+        let mut b = started();
+        let fx = b.command("panel\textensions", 1);
+        assert!(fx.contains(&Effect::Layout) && fx.contains(&Effect::Render));
+        assert_eq!(b.panel, Panel::Extensions);
+        let json = b.state_json();
+        assert!(json.contains("\"panel\":\"extensions\"") && json.contains("\"extStarted\":false"));
+        // o botão de novo fecha o painel
+        b.command("panel\textensions", 2);
+        assert_eq!(b.panel, Panel::Closed);
+        // abrir configurações troca de painel sem passar pelo fechado
+        b.command("panel\textensions", 3);
+        b.command("panel\tsettings", 4);
+        assert_eq!(b.panel, Panel::Settings);
     }
 }

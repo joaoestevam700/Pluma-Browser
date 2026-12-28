@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 
 use crate::adblock::{self, Engine};
+use crate::pip;
+use crate::privacy;
 use crate::text::json;
 use crate::url;
 
@@ -10,6 +12,12 @@ pub struct Shield {
     pub engine: Engine,
     pub enabled: bool,
     pub allowed: BTreeSet<String>,
+    /// Janelas só com clique de verdade do usuário (vale com o bloqueador ligado).
+    pub popups: bool,
+    /// Os sites veem o pedido de notificações como já recusado.
+    pub notifications: bool,
+    /// Tirar `utm_` e semelhantes do endereço que a página enxerga.
+    pub strip_tracking: bool,
 }
 
 impl Shield {
@@ -18,6 +26,9 @@ impl Shield {
             engine,
             enabled: true,
             allowed: BTreeSet::new(),
+            popups: true,
+            notifications: true,
+            strip_tracking: true,
         }
     }
 
@@ -51,6 +62,36 @@ impl Shield {
         ))
     }
 
+    /// JavaScript da "guarda" (janelas que abrem sozinhas e avisos falsos de notificação).
+    /// `None` quando as duas proteções estão desligadas.
+    pub fn guard_script(&self) -> Option<String> {
+        let popups = self.enabled && self.popups;
+        let strip = self.enabled && self.strip_tracking;
+        if !popups && !self.notifications && !strip {
+            return None;
+        }
+        let off: Vec<String> = self.allowed.iter().map(|host| json(host)).collect();
+        let track = if strip { privacy::tracking_json() } else { "null".to_string() };
+        Some(format!(
+            "{}({{\"popups\":{},\"notifications\":{},\"track\":{}}},[{}]);",
+            include_str!("guard.js").trim_end(),
+            popups,
+            self.notifications,
+            track,
+            off.join(",")
+        ))
+    }
+
+    /// Tudo o que roda no começo de cada página e quadro: os remendos, a guarda e o "agente" do
+    /// botão de imagem sobre imagem (que fica quieto até a barra chamar). Nunca é `None`.
+    pub fn page_script(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        parts.extend(self.scriptlet_script());
+        parts.extend(self.guard_script());
+        parts.push(pip::agent().trim_end().to_string());
+        Some(parts.join("\n"))
+    }
+
     /// JavaScript que esconde os espaços de anúncio.
     ///
     /// Usa uma folha de estilo "construída", que a política de segurança (CSP) do site
@@ -60,15 +101,28 @@ impl Shield {
             return None;
         }
         let css = self.engine.cosmetic_css(page);
-        if css.is_empty() {
+        let procedural = self.engine.procedural_rules(page);
+        if css.is_empty() && procedural.is_empty() {
             return None;
         }
-        Some(format!(
-            "(function(css){{try{{if(document.__pluma)return;var s=new CSSStyleSheet();\
-             s.replaceSync(css);document.adoptedStyleSheets=[...document.adoptedStyleSheets,s];\
-             document.__pluma=true}}catch(e){{}}}})({});",
-            json(&css)
-        ))
+        let mut script = String::new();
+        if !css.is_empty() {
+            script.push_str(&format!(
+                "(function(css){{try{{if(document.__pluma)return;var s=new CSSStyleSheet();\
+                 s.replaceSync(css);document.adoptedStyleSheets=[...document.adoptedStyleSheets,s];\
+                 document.__pluma=true}}catch(e){{}}}})({});",
+                json(&css)
+            ));
+        }
+        if !procedural.is_empty() {
+            let rules: Vec<String> = procedural.iter().map(|r| json(r)).collect();
+            script.push_str(&format!(
+                "{}([{}]);",
+                include_str!("procedural.js").trim_end(),
+                rules.join(",")
+            ));
+        }
+        Some(script)
     }
 }
 

@@ -14,6 +14,7 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
     const OEM_PLUS: u32 = 0xBB;
     const OEM_MINUS: u32 = 0xBD;
     const F6: u32 = 0x75;
+    const F9: u32 = 0x78;
     const F11: u32 = 0x7A;
     const NTH: [&str; 9] = [
         "nth\t1", "nth\t2", "nth\t3", "nth\t4", "nth\t5", "nth\t6", "nth\t7", "nth\t8", "nth\t9",
@@ -36,6 +37,7 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
             (false, _) if letter('H') => "panel\thistory",
             (false, _) if letter('J') => "panel\tdownloads",
             (false, _) if letter('F') => "find",
+            (false, _) if letter('P') => "print",
             // "+" é Ctrl+= em muitos teclados, por isso Shift não importa aqui
             (_, OEM_PLUS | NUMPAD_ADD) => "zoom\tin",
             (_, OEM_MINUS | NUMPAD_SUBTRACT) => "zoom\tout",
@@ -61,6 +63,7 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
         F3 if shift => Some("find-prev"),
         F3 => Some("find-next"),
         F6 => Some("focus-address"),
+        F9 => Some("reader"),
         F11 => Some("fullscreen"),
         _ => None,
     }

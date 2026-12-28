@@ -40,6 +40,22 @@ pub struct Config {
     pub extensions: bool,
     /// Pastas (dentro de `extensoes`) das extensões que o usuário deixou desligadas.
     pub extensions_off: BTreeSet<String>,
+    /// Não deixar o site abrir janelas sem um clique de verdade do usuário.
+    pub popup_guard: bool,
+    /// Usar também as listas de incômodos (avisos de cookies, janelas de "assine", etc.).
+    pub extra_lists: bool,
+    /// Tirar `utm_`, `fbclid` e semelhantes dos endereços.
+    pub strip_tracking: bool,
+    /// Abrir sempre a versão segura (https) dos sites e avisar quando ela não existe.
+    pub https_only: bool,
+    /// Apagar cookies e dados dos sites quando o Pluma abrir de novo.
+    pub clear_on_exit: bool,
+    /// Procurar versão nova do Pluma sozinho.
+    pub auto_update: bool,
+    /// A versão do Pluma que estava aberta da última vez (para mostrar as novidades).
+    pub last_version: String,
+    /// Quando (em segundos desde 1970) foi a última procura por versão nova.
+    pub update_checked: u64,
 }
 
 impl Default for Config {
@@ -57,6 +73,14 @@ impl Default for Config {
             low_memory: false,
             extensions: false,
             extensions_off: BTreeSet::new(),
+            popup_guard: true,
+            extra_lists: false,
+            strip_tracking: true,
+            https_only: false,
+            clear_on_exit: false,
+            auto_update: true,
+            last_version: String::new(),
+            update_checked: 0,
         }
     }
 }
@@ -80,6 +104,14 @@ impl Config {
                 "bloquear_notificacoes" => c.block_notifications = value != "0",
                 "economia_memoria" => c.low_memory = value == "1",
                 "extensoes" => c.extensions = value == "1",
+                "bloquear_janelas" => c.popup_guard = value != "0",
+                "listas_extras" => c.extra_lists = value == "1",
+                "limpar_rastreio" => c.strip_tracking = value != "0",
+                "somente_https" => c.https_only = value == "1",
+                "apagar_ao_fechar" => c.clear_on_exit = value == "1",
+                "atualizar_pluma" => c.auto_update = value != "0",
+                "ultima_versao" => c.last_version = value.chars().take(32).collect(),
+                "checagem_atualizacao" => c.update_checked = value.parse().unwrap_or(0),
                 "extensoes_desligadas" => {
                     c.extensions_off = value
                         .split(',')
@@ -104,7 +136,7 @@ impl Config {
         let allowed: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
         let off: Vec<&str> = self.extensions_off.iter().map(String::as_str).collect();
         format!(
-            "busca={}\nbloqueador={}\nrestaurar_sessao={}\ndormir_minutos={}\nperguntar_download={}\natualizar_listas={}\nabas_verticais={}\nbloquear_notificacoes={}\neconomia_memoria={}\npermitidos={}\nextensoes={}\nextensoes_desligadas={}\n",
+            "busca={}\nbloqueador={}\nrestaurar_sessao={}\ndormir_minutos={}\nperguntar_download={}\natualizar_listas={}\nabas_verticais={}\nbloquear_notificacoes={}\neconomia_memoria={}\npermitidos={}\nextensoes={}\nextensoes_desligadas={}\nbloquear_janelas={}\nlistas_extras={}\nlimpar_rastreio={}\nsomente_https={}\napagar_ao_fechar={}\natualizar_pluma={}\nultima_versao={}\nchecagem_atualizacao={}\n",
             self.search,
             u8::from(self.adblock),
             u8::from(self.restore),
@@ -116,7 +148,15 @@ impl Config {
             u8::from(self.low_memory),
             allowed.join(","),
             u8::from(self.extensions),
-            off.join(",")
+            off.join(","),
+            u8::from(self.popup_guard),
+            u8::from(self.extra_lists),
+            u8::from(self.strip_tracking),
+            u8::from(self.https_only),
+            u8::from(self.clear_on_exit),
+            u8::from(self.auto_update),
+            one_line(&self.last_version),
+            self.update_checked
         )
     }
 }

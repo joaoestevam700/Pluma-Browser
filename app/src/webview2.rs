@@ -2,7 +2,7 @@
 //! bloquear pedidos de rede, atalhos de teclado, histórico e tela cheia de vídeo.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -19,9 +19,11 @@ use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
     BrowserExtensionRemoveCompletedHandler, ProfileAddBrowserExtensionCompletedHandler,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
     FindActiveMatchIndexChangedEventHandler, FocusChangedEventHandler, FindMatchCountChangedEventHandler,
-    FindStartCompletedHandler, HistoryChangedEventHandler, PermissionRequestedEventHandler,
+    FindStartCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler,
     StateChangedEventHandler,
     WebResourceRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
@@ -591,6 +593,99 @@ pub fn enable_autofill(view: &WebView) -> Result<()> {
         let settings = view.webview().Settings()?.cast::<ICoreWebView2Settings4>()?;
         settings.SetIsPasswordAutosaveEnabled(true)?;
         settings.SetIsGeneralAutofillEnabled(true)
+    }
+}
+
+/// Avisa o núcleo quando a página principal termina de carregar ou falha (menos quando o
+/// próprio usuário cancelou ou trocou de endereço no meio do caminho).
+pub fn attach_navigation_done(view: &WebView, id: Id, proxy: EventLoopProxy<UserEvent>) -> Result<()> {
+    let core = view.webview();
+    unsafe {
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut success = BOOL::default();
+            args.IsSuccess(&mut success)?;
+            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+            args.WebErrorStatus(&mut status)?;
+            if success.as_bool() || status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                let _ = proxy.send_event(UserEvent::NavDone(id, success.as_bool()));
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        core.add_NavigationCompleted(&handler, &mut token)
+    }
+}
+
+/// Anota, a cada pedido de janela nova, se veio de um clique do usuário. O `wry` só decide o que
+/// fazer com o pedido um instante depois (já no laço de mensagens da janela), quando esta
+/// anotação já foi feita. Se o WebView2 não souber dizer, a janela é tratada como pedida pelo
+/// usuário (nunca bloqueia por engano).
+pub fn attach_user_initiated(view: &WebView, initiated: Rc<Cell<bool>>) -> Result<()> {
+    let core = view.webview();
+    unsafe {
+        let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut user: BOOL = true.into();
+            if args.IsUserInitiated(&mut user).is_err() {
+                user = true.into();
+            }
+            initiated.set(user.as_bool());
+            Ok(())
+        }));
+        let mut token = 0i64;
+        core.add_NewWindowRequested(&handler, &mut token)
+    }
+}
+
+/// Faz um clique de verdade (botão esquerdo) no ponto `(x, y)` da página, pelo protocolo de
+/// depuração do Chromium. Para o Chromium é um clique do usuário, que é o que ele exige para
+/// deixar um vídeo flutuar. `done(false)` se algum passo do clique falhar.
+pub fn click_page(view: &WebView, x: f64, y: f64, done: Rc<dyn Fn(bool)>) -> Result<()> {
+    let at = |kind: &str, buttons: u8| {
+        let pressed = if kind == "mouseMoved" {
+            String::new()
+        } else {
+            ",\"button\":\"left\",\"clickCount\":1".to_string()
+        };
+        format!(
+            "{{\"type\":\"{kind}\",\"x\":{x:.1},\"y\":{y:.1},\"buttons\":{buttons},\"pointerType\":\"mouse\"{pressed}}}"
+        )
+    };
+    let steps: VecDeque<String> = [
+        at("mouseMoved", 0),
+        at("mousePressed", 1),
+        at("mouseReleased", 0),
+    ]
+    .into();
+    send_mouse_steps(view.webview(), steps, done)
+}
+
+/// Manda os eventos do mouse um depois do outro (cada um só sai quando o anterior terminou).
+fn send_mouse_steps(
+    core: ICoreWebView2,
+    mut steps: VecDeque<String>,
+    done: Rc<dyn Fn(bool)>,
+) -> Result<()> {
+    let Some(params) = steps.pop_front() else {
+        done(true);
+        return Ok(());
+    };
+    let (next_core, next_done) = (core.clone(), Rc::clone(&done));
+    unsafe {
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, _| {
+            if result.is_err() {
+                next_done(false);
+            } else if send_mouse_steps(next_core, steps, Rc::clone(&next_done)).is_err() {
+                next_done(false);
+            }
+            Ok(())
+        }));
+        core.CallDevToolsProtocolMethod(w!("Input.dispatchMouseEvent"), &HSTRING::from(params), &handler)
     }
 }
 

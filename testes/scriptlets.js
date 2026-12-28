@@ -56,6 +56,24 @@ const LIST = [
   's7.test##+js(set, flag, true);window.pwned=1)',
   // com vírgula escapada e um site com várias partes
   'a.b.s8.test##+js(rmnt, script, a\\, b)',
+  // pedidos de rede, valores guardados e links
+  'n1.test##+js(no-fetch-if, url:/ads/track)',
+  'n1.test##+js(prevent-fetch, /pagead/ method:POST, responseBody, emptyObj)',
+  'n1.test##+js(no-xhr-if, /ads/xhr)',
+  'n1.test##+js(set-cookie, consent, accepted)',
+  'n1.test##+js(set-cookie, bad name;x, accepted)',
+  'n1.test##+js(set-cookie, evil, <script>alert(1)</script>)',
+  'n1.test##+js(set-local-storage-item, cookieBanner, true)',
+  'n1.test##+js(set-local-storage-item, gone, $remove$)',
+  'n1.test##+js(set-local-storage-item, evil, <b>x</b>)',
+  'n1.test##+js(set-session-storage-item, seen, 1)',
+  'n1.test##+js(set-attr, #box, data-ok, true)',
+  'n1.test##+js(set-attr, #box, onclick, true)',
+  'n1.test##+js(href-sanitizer, a.redir, ?u)',
+  'n2.test##+js(disable-newtab-links)',
+  'n2.test##+js(adjust-setTimeout, countdownDone, 1000, 0.01)',
+  'n2.test##+js(noeval-if, adblock)',
+  'n3.test##+js(noeval)',
 ].join('\\n');
 
 const PAGES = {
@@ -99,6 +117,19 @@ const PAGES = {
   'off.test': `<title>off</title><script>var flag = false;</script>`,
   'nada.test': `<title>nada</title><script>var flag = false;</script>`,
   's7.test': `<title>s7</title><script>var flag = false; window.a = {};</script>`,
+  'n1.test': `<title>n1</title><div id="box">c</div>
+    <a class="redir" id="r1" href="https://t.example/go?u=https%3A%2F%2Fdest.example%2Fpage">x</a>
+    <a class="redir" id="r2" href="https://t.example/go?u=javascript%3Aalert(1)">y</a>
+    <script>window.__ok = true;</script>`,
+  'n2.test': `<title>n2</title><a id="nt" href="#novo" target="_blank">nova aba</a><a id="same" href="#mesma">mesma</a>
+    <script>
+      window.t = {};
+      setTimeout(function countdownDone() { window.t.done = 1; }, 1000);
+      setTimeout(function countdownDone() { window.t.slow = 1; }, 600);
+      setTimeout(function otherWork() { window.t.other = 1; }, 1000);
+      document.documentElement.setAttribute('data-ev', JSON.stringify([eval('1+1'), String(eval('"adblock"')), eval('"ok"')]));
+    </script>`,
+  'n3.test': `<title>n3</title><script>document.title = 'eval:' + String(eval('1+1'));</script>`,
   'a.b.s8.test': `<title>s8</title><script>window.x = 1; /* a, b */</script><script>window.y = 1;</script>`,
 };
 
@@ -124,6 +155,9 @@ async function open(browser, script, host, extra = {}) {
     const key = url.pathname === '/frame' ? `${url.hostname}/frame` : url.hostname;
     if (url.pathname === '/api/player') {
       return route.fulfill({ contentType: 'application/json', body: JSON_PLAYER });
+    }
+    if (url.pathname === '/api/network-probe') {
+      return route.fulfill({ contentType: 'application/json', body: '{"real":true}' });
     }
     if (url.pathname === '/api/other') {
       return route.fulfill({ contentType: 'application/json', body: JSON_PLAYER });
@@ -298,6 +332,104 @@ async function open(browser, script, host, extra = {}) {
     await context.close();
   });
 
+
+  await step('no-fetch-if / no-xhr-if: o pedido combinado nem sai; os outros seguem', async () => {
+    const hits = [];
+    const { page, context, errors } = await open(browser, full, 'n1.test');
+    await context.route('**/*', route => { hits.push(new URL(route.request().url()).pathname); return route.fulfill({ status: 404, body: 'rede' }); });
+    const r = await page.evaluate(async () => {
+      const out = {};
+      const a = await fetch('/ads/track?id=1');
+      out.track = [a.status, await a.text()];
+      const b = await fetch('/pagead/x', { method: 'POST' });
+      out.pagead = [b.status, await b.text()];
+      const c = await fetch('/pagead/x');
+      out.pageadGet = [c.status, await c.text()];
+      const d = await fetch('/conteudo');
+      out.other = [d.status, await d.text()];
+      out.xhr = await new Promise(resolve => {
+        const x = new XMLHttpRequest();
+        x.open('GET', '/ads/xhr?a=1');
+        x.onload = () => resolve([x.status, x.readyState, x.responseText]);
+        x.onerror = () => resolve('erro');
+        x.send();
+      });
+      out.xhrOther = await new Promise(resolve => {
+        const x = new XMLHttpRequest();
+        x.open('GET', '/conteudo-xhr');
+        x.onload = () => resolve([x.status, x.responseText]);
+        x.send();
+      });
+      return out;
+    });
+    assert.deepEqual(r.track, [200, ''], 'resposta vazia, sem rede');
+    assert.deepEqual(r.pagead, [200, '{}'], 'emptyObj');
+    assert.equal(r.pageadGet[0], 404, 'outro método passa');
+    assert.deepEqual(r.other, [404, 'rede']);
+    assert.deepEqual(r.xhr, [200, 4, '']);
+    assert.deepEqual(r.xhrOther, [404, 'rede']);
+    assert.ok(!hits.includes('/ads/track') && !hits.includes('/ads/xhr'), 'nada foi para a rede: ' + hits.join(','));
+    assert.ok(hits.includes('/conteudo') && hits.includes('/conteudo-xhr'));
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  await step('set-cookie, set-local/session-storage-item, set-attr: só valores simples', async () => {
+    const { page, context, errors } = await open(browser, full, 'n1.test');
+    await page.evaluate(() => { localStorage.setItem('gone', '1'); });
+    await page.reload();
+    await page.waitForTimeout(150);
+    const r = await page.evaluate(() => ({
+      cookie: document.cookie,
+      local: [localStorage.getItem('cookieBanner'), localStorage.getItem('gone'), localStorage.getItem('evil')],
+      session: sessionStorage.getItem('seen'),
+      attr: [document.getElementById('box').getAttribute('data-ok'), document.getElementById('box').hasAttribute('onclick')],
+    }));
+    assert.ok(r.cookie.includes('consent=accepted'), r.cookie);
+    assert.ok(!r.cookie.includes('evil') && !r.cookie.includes('bad'), 'nome ou valor fora do permitido: ignorado');
+    assert.deepEqual(r.local, ['true', null, null]);
+    assert.equal(r.session, '1');
+    assert.deepEqual(r.attr, ['true', false], 'atributos de evento (onclick) nunca são criados');
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  await step('href-sanitizer troca o endereço de passagem, mas só por http(s)', async () => {
+    const { page, context } = await open(browser, full, 'n1.test');
+    await page.waitForTimeout(150);
+    const r = await page.evaluate(() => [document.getElementById('r1').href, document.getElementById('r2').getAttribute('href')]);
+    assert.equal(r[0], 'https://dest.example/page');
+    assert.equal(r[1], 'https://t.example/go?u=javascript%3Aalert(1)', 'javascript: é recusado');
+    await context.close();
+  });
+
+  await step('disable-newtab-links, adjust-setTimeout e noeval-if', async () => {
+    const { page, context } = await open(browser, full, 'n2.test');
+    let popups = 0;
+    context.on('page', () => { popups++; });
+    await page.click('#nt');
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => location.hash), '', 'link com target=_blank não faz nada');
+    assert.equal(popups, 0);
+    await page.click('#same');
+    assert.equal(await page.evaluate(() => location.hash), '#mesma', 'link comum continua funcionando');
+    await page.waitForTimeout(250);
+    const t = await page.evaluate(() => window.t);
+    assert.equal(t.done, 1, 'contagem de 1000ms com o texto combinado foi acelerada');
+    assert.equal(t.slow, undefined, 'atraso diferente do combinado não é mexido');
+    assert.equal(t.other, undefined, 'outro código não é mexido');
+    // (quem lê é o próprio atributo: o `page.evaluate` do Playwright também usa eval)
+    const ev = JSON.parse(await page.getAttribute('html', 'data-ev'));
+    assert.deepEqual(ev, [2, 'undefined', 'ok'], 'só o eval com o texto combinado é neutralizado');
+    await context.close();
+  });
+
+  await step('noeval desliga o eval da página', async () => {
+    const { page, context } = await open(browser, full, 'n3.test');
+    assert.equal(await page.title(), 'eval:undefined');
+    await context.close();
+  });
+
   // --- chave de liga/desliga: igual ao que o Pluma faz ---
   await ask('start');
   await ask('navigating', 'https://off.test/', '1');
@@ -323,7 +455,9 @@ async function open(browser, script, host, extra = {}) {
     const answer = await ask('cmd', 'adblock');
     const refresh = answer.effects.find(e => e.t === 'refresh-scriptlets');
     assert.ok(refresh, 'também troca o script');
-    assert.equal(refresh.script, '');
+    assert.ok(!refresh.script.includes('__plumaScriptlets'), 'nenhum remendo');
+    assert.ok(!refresh.script.includes('removeAttribute'), 'nenhum remendo');
+    assert.ok(refresh.script.includes('"popups":false'), 'a guarda de janelas acompanha o bloqueador; só o aviso de notificações fica');
     const back = await ask('cmd', 'adblock');
     assert.ok(back.effects.find(e => e.t === 'refresh-scriptlets').script.length > 1000);
   });

@@ -75,6 +75,23 @@ pub fn start(dir: &Path, url: &str, before_forward: impl FnOnce()) -> Role {
     }
 }
 
+/// Espera (até `limit`) a cópia que está fechando largar a porta. Quem acabou de ser aberto por
+/// uma atualização usa isto: a cópia antiga ainda está saindo, e sem esperar ela entregaria o
+/// pedido à cópia que vai morrer. `true` = não há mais cópia respondendo.
+pub fn wait_until_free(dir: &Path, limit: Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        match read_file(dir) {
+            Some((port, _)) if reachable(port) => {}
+            _ => return true,
+        }
+        if started.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 fn read_file(dir: &Path) -> Option<(u16, String)> {
     let text = fs::read_to_string(dir.join(FILE)).ok()?;
     let mut lines = text.lines();
@@ -228,6 +245,19 @@ mod tests {
     }
 
     const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn waiting_ends_when_the_old_copy_is_gone() {
+        let dir = temp_dir("esperar");
+        // ninguém aberto: não espera
+        assert!(wait_until_free(&dir, Duration::from_millis(50)));
+        let (first, _received) = serve(&dir);
+        // cópia ainda de pé: esgota o tempo e diz que não ficou livre
+        assert!(!wait_until_free(&dir, Duration::from_millis(300)));
+        // a cópia sai (o fio que atende não importa: o arquivo some e a porta deixa de ser lida)
+        first.forget();
+        assert!(wait_until_free(&dir, Duration::from_millis(300)));
+    }
 
     #[test]
     fn only_web_and_file_addresses_are_accepted() {

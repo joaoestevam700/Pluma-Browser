@@ -48,12 +48,16 @@ fn effect_json(browser: &Browser, effect: &Effect) -> String {
             )
         }
         Effect::RefreshScriptlets => {
-            let script = browser.shield.borrow().scriptlet_script();
+            let script = browser.shield.borrow().page_script();
             format!(
                 "{{\"t\":\"refresh-scriptlets\",\"script\":{}}}",
                 json(&script.unwrap_or_default())
             )
         }
+        Effect::ShowPage { id, html } => format!(
+            "{{\"t\":\"show-page\",\"id\":{id},\"html\":{}}}",
+            json(html)
+        ),
         Effect::OpenFile(path) => format!("{{\"t\":\"open-file\",\"path\":{}}}", json(path)),
         Effect::ShowFile(path) => format!("{{\"t\":\"show-file\",\"path\":{}}}", json(path)),
         Effect::CancelDownload(id) => simple("cancel-download", *id),
@@ -80,6 +84,20 @@ fn effect_json(browser: &Browser, effect: &Effect) -> String {
         Effect::InstallSelf => "{\"t\":\"install-self\"}".into(),
         Effect::PickElement { id, script } => {
             format!("{{\"t\":\"pick-element\",\"id\":{id},\"script\":{}}}", json(script))
+        }
+        Effect::PageScript { id, script } => {
+            format!("{{\"t\":\"page-script\",\"id\":{id},\"script\":{}}}", json(script))
+        }
+        Effect::UpdateCheck { manual } => format!("{{\"t\":\"update-check\",\"manual\":{manual}}}"),
+        Effect::UpdateDownload(release) => {
+            format!("{{\"t\":\"update-download\",\"version\":{}}}", json(&release.version))
+        }
+        Effect::UpdateRestart => "{\"t\":\"update-restart\"}".into(),
+        Effect::PipScript { id, script } => {
+            format!("{{\"t\":\"pip-script\",\"id\":{id},\"script\":{}}}", json(script))
+        }
+        Effect::PipClick { id, x, y } => {
+            format!("{{\"t\":\"pip-click\",\"id\":{id},\"x\":{x},\"y\":{y}}}")
         }
         Effect::ReloadEngine => "{\"t\":\"reload-engine\"}".into(),
         Effect::ExtensionPickFile => "{\"t\":\"extension-pick-file\"}".into(),
@@ -244,6 +262,29 @@ fn main() {
             // external <endereço>   default-status <1/0>   default-registered <1/0>
             // ext-file <caminho>   ext-installed <pasta>   ext-failed <motivo>   ext-page <endereço>
             // page-message <aba> <mensagem>   (o "Bloquear elemento" respondendo)
+            // retarget <aba> <endereço https>   nav-done <aba> <1/0>   (modo "só HTTPS")
+            // update-poll <relógio>   update-checked <manual 1/0> <versão ou "erro: texto"> <relógio>
+            // update-downloaded <ok ou texto do erro>   update-install-failed <texto>   whats-new
+            "update-poll" => browser.update_poll(part(1).parse().unwrap_or(0)),
+            "update-checked" => {
+                let result = match part(2).strip_prefix("erro:") {
+                    Some(error) => Err(error.trim().to_string()),
+                    None => Ok(pluma_core::update::Release {
+                        version: part(2).to_string(),
+                        notes: "- novidade de teste".into(),
+                        page: String::new(),
+                        exe_url: format!("https://github.com/a/b/releases/download/v{}/pluma.exe", part(2)),
+                        exe_size: 5_000_000,
+                        hash_url: None,
+                    }),
+                };
+                browser.update_checked(result, part(1) == "1", part(3).parse().unwrap_or(0))
+            }
+            "update-downloaded" => browser.update_downloaded(if part(1) == "ok" { Ok(()) } else { Err(part(1).to_string()) }),
+            "update-install-failed" => browser.update_install_failed(part(1)),
+            "whats-new" => browser.whats_new(now),
+            "retarget" => browser.retarget(part(1).parse().unwrap_or(0), part(2)),
+            "nav-done" => browser.navigation_done(part(1).parse().unwrap_or(0), part(2) == "1"),
             "external" => browser.open_external(part(1), now),
             "default-status" => browser.default_status(part(1) == "1"),
             "default-registered" => browser.default_registered(part(1) == "1"),
@@ -269,6 +310,13 @@ fn main() {
             }
             "scriptlets" => {
                 let script = browser.shield.borrow().scriptlet_script();
+                let _ = writeln!(out, "{{\"script\":{}}}", json(&script.unwrap_or_default()));
+                let _ = out.flush();
+                continue;
+            }
+            // guard   responde o script da guarda (janelas sozinhas e avisos falsos); vazio = nenhum
+            "guard" => {
+                let script = browser.shield.borrow().guard_script();
                 let _ = writeln!(out, "{{\"script\":{}}}", json(&script.unwrap_or_default()));
                 let _ = out.flush();
                 continue;

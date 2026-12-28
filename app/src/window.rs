@@ -20,6 +20,7 @@ use pluma_core::picker;
 use pluma_core::shield::Shield;
 use pluma_core::text::json;
 use pluma_core::store::Store;
+use pluma_core::update::{self, Release};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
@@ -36,7 +37,7 @@ use wry::{
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
-use crate::{dialogs, extensions, importer, system, updater, webview2};
+use crate::{dialogs, extensions, importer, selfupdate, system, updater, webview2};
 
 /// Todas as páginas precisam usar os mesmos argumentos. A lista padrão do `wry` também
 /// desliga o SmartScreen (proteção contra golpes); aqui ele fica ligado.
@@ -94,6 +95,8 @@ pub enum UserEvent {
     /// Mensagem do "Bloquear elemento" vinda de uma página (já filtrada: só as que começam
     /// com o prefixo do seletor chegam até aqui).
     PagePick(Id, String),
+    /// O clique que faz o vídeo flutuar não pôde ser feito nesta aba.
+    PipClickFailed(Id),
     /// O bloqueador foi remontado do zero em outro fio (depois de apagar regras do usuário).
     Engine(Box<Engine>),
     /// O usuário escolheu um arquivo na janela "Adicionar extensão".
@@ -102,6 +105,21 @@ pub enum UserEvent {
     ExtensionInstalled(std::result::Result<String, String>),
     /// Endereço de uma página de extensão para abrir numa aba.
     ExtensionPage(String),
+    /// Modo "só HTTPS": a página tentou ir para um `http://` e a janela cancelou o pedido; o
+    /// endereço é o `https://` equivalente.
+    Retarget(Id, String),
+    /// A página principal terminou de carregar (`true`) ou falhou (`false`, sem contar os pedidos
+    /// cancelados pelo próprio usuário).
+    NavDone(Id, bool),
+    /// Terminou a procura por uma versão nova do Pluma no GitHub.
+    UpdateChecked {
+        result: std::result::Result<Release, String>,
+        manual: bool,
+    },
+    /// Terminou o download (e a conferência) da versão nova do Pluma.
+    UpdateDownloaded(std::result::Result<(), String>),
+    /// A troca do programa não deu certo (o motivo, em português).
+    UpdateInstallFailed(String),
 }
 
 struct Page {
@@ -127,6 +145,10 @@ struct App {
     ask: webview2::Ask,
     /// Recusar pedidos de notificação dos sites (cópia da configuração, lida pelas páginas).
     block_notifications: Rc<Cell<bool>>,
+    /// Janelas que o site abre sem clique do usuário são recusadas (cópia da configuração).
+    popup_guard: Rc<Cell<bool>>,
+    /// Modo "só HTTPS" (cópia da configuração, lida pela página a cada navegação).
+    https_only: Rc<Cell<bool>>,
     /// Argumentos do WebView2: iguais para a barra e para todas as páginas.
     args: String,
     /// As extensões estavam ligadas quando o Pluma abriu (o ambiente do WebView2 nasce assim e
@@ -142,6 +164,15 @@ struct App {
     focus_find: bool,
     unsaved: bool,
     quit: bool,
+    /// Não trocar o programa ao fechar (o instalador está copiando-o neste momento).
+    keep_exe: bool,
+}
+
+/// Segundos desde 1970 (o relógio de parede), para marcar a última procura de atualização.
+fn wall_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn explorer() -> PathBuf {
@@ -232,7 +263,7 @@ fn data_dir() -> PathBuf {
 
 /// Lista embutida mais os arquivos .txt das pastas "listas". Os que o próprio Pluma baixou
 /// (na pasta de dados) valem no lugar dos de mesmo nome que vieram junto do programa.
-fn load_engine(data: &Path) -> Engine {
+fn load_engine(data: &Path, extras: bool) -> Engine {
     let mut engine = Engine::new();
     engine.add_list(include_str!("../../listas/basico.txt"), true);
     let downloaded = data.join("listas");
@@ -258,9 +289,15 @@ fn load_engine(data: &Path) -> Engine {
             if shipped && newer.contains(&file.file_name()) {
                 continue;
             }
+            let extra = lists::is_extra(&file.file_name().to_string_lossy());
+            if extra && !extras {
+                continue;
+            }
             if path.extension().is_some_and(|e| e == "txt") {
                 if let Ok(bytes) = std::fs::read(path) {
-                    engine.add_list(&String::from_utf8_lossy(&bytes), false);
+                    // As listas de incômodos existem justamente para esconder coisas "em qualquer
+                    // site" (avisos de cookies); nas outras listas isso fica de fora, por peso.
+                    engine.add_list(&String::from_utf8_lossy(&bytes), extra);
                 }
             }
         }
@@ -273,7 +310,12 @@ impl App {
         let data = data_dir();
         std::fs::create_dir_all(data.join("listas"))?;
         let store = Store::load(data.clone());
-        let browser = Browser::new(store, Shield::new(load_engine(&data)));
+        // "Apagar ao fechar": antes de o motor das páginas abrir, os arquivos ainda não estão em uso.
+        if store.config.clear_on_exit {
+            let _ = pluma_core::privacy::clear_site_data(&data.join("perfil"));
+        }
+        let extras = store.config.extra_lists;
+        let browser = Browser::new(store, Shield::new(load_engine(&data, extras)));
 
         let window = WindowBuilder::new()
             .with_title("Pluma")
@@ -316,6 +358,8 @@ impl App {
         let owner = window.hwnd();
         let ask_download = browser.store.config.ask_download;
         let block_notifications = Rc::new(Cell::new(browser.store.config.block_notifications));
+        let popup_guard = Rc::new(Cell::new(browser.store.config.popup_guard));
+        let https_only = Rc::new(Cell::new(browser.store.config.https_only));
         // downloads guardados da última vez já usam os primeiros números
         let first_download = browser.download_id_floor();
 
@@ -337,6 +381,8 @@ impl App {
                 owner,
             },
             block_notifications,
+            popup_guard,
+            https_only,
             args,
             extensions_on,
             default_checked: Instant::now(),
@@ -346,6 +392,7 @@ impl App {
             focus_find: false,
             unsaved: false,
             quit: false,
+            keep_exe: false,
         })
     }
 
@@ -355,13 +402,15 @@ impl App {
     fn update_lists(&self, manual: bool) {
         let proxy = self.proxy.clone();
         let data = data_dir();
+        let extras = self.browser.store.config.extra_lists;
         std::thread::spawn(move || {
             if !manual {
                 std::thread::sleep(Duration::from_secs(20));
             }
             let curl = updater::curl_path();
-            let outcome = updater::run(&data, manual, curl.as_deref(), &lists::SOURCES);
-            let engine = (outcome.downloaded > 0).then(|| Box::new(load_engine(&data)));
+            let sources = lists::active_sources(extras);
+            let outcome = updater::run(&data, manual, curl.as_deref(), &sources);
+            let engine = (outcome.downloaded > 0).then(|| Box::new(load_engine(&data, extras)));
             let _ = proxy.send_event(UserEvent::Lists {
                 engine,
                 downloaded: outcome.downloaded,
@@ -381,6 +430,11 @@ impl App {
 
         let (nav_url, popup_url) = (Rc::clone(&url), Rc::clone(&url));
         let popup_shield = Rc::clone(&shield);
+        let initiated = Rc::new(Cell::new(true));
+        let popup_initiated = Rc::clone(&initiated);
+        let popup_guard = Rc::clone(&self.popup_guard);
+        let https_only = Rc::clone(&self.https_only);
+        let on_secure = self.proxy.clone();
         let on_navigate = self.proxy.clone();
         let on_load = self.proxy.clone();
         let on_title = self.proxy.clone();
@@ -395,6 +449,13 @@ impl App {
             .with_visible(false)
             .with_focused(false)
             .with_navigation_handler(move |target| {
+                // Modo "só HTTPS": cancela o pedido `http://` e manda abrir o `https://`.
+                if https_only.get() {
+                    if let Some(secure) = pluma_core::privacy::upgrade_https(&target) {
+                        let _ = on_secure.send_event(UserEvent::Retarget(id, secure));
+                        return false;
+                    }
+                }
                 if pluma_core::browser::is_web(&target) {
                     nav_url.borrow_mut().clone_from(&target);
                 }
@@ -415,13 +476,19 @@ impl App {
             // o núcleo ainda confere a senha, a aba e o seletor.
             .with_ipc_handler(move |request: Request<String>| {
                 let body = request.into_body();
-                if picker::is_candidate(&body) {
+                if picker::is_candidate(&body) || pluma_core::pip::is_candidate(&body) {
                     let _ = on_pick.send_event(UserEvent::PagePick(id, body));
                 }
             })
             .with_new_window_req_handler(move |target, features| {
                 let page = popup_url.borrow();
                 if popup_shield.borrow().blocks_popup(&page, &target) {
+                    let _ = on_popup.send_event(UserEvent::Blocked(id));
+                    return NewWindowResponse::Deny;
+                }
+                // Janela que o site abriu sozinho (sem clique do usuário): recusada, a não ser que
+                // o bloqueador esteja desligado neste site ou a opção esteja desligada.
+                if popup_guard.get() && !popup_initiated.get() && popup_shield.borrow().active_for(&page) {
                     let _ = on_popup.send_event(UserEvent::Blocked(id));
                     return NewWindowResponse::Deny;
                 }
@@ -439,12 +506,16 @@ impl App {
         // Opcional: sem ele só ficam de fora os remendos (anúncios de vídeo e anti-bloqueador).
         // Precisa estar registrado antes de a página carregar o primeiro endereço.
         let mut scriptlets = String::new();
-        let script = shield.borrow().scriptlet_script();
+        let script = shield.borrow().page_script();
         let _ = webview2::set_scriptlets(&view, script.as_deref(), &mut scriptlets);
 
         webview2::attach_blocker(&view, id, Rc::clone(&url), shield, self.proxy.clone())?;
         webview2::attach_page_events(&view, id, Rc::clone(&url), self.proxy.clone())?;
         webview2::attach_shortcuts(&view, self.proxy.clone())?;
+        // Opcional: sem ele o modo "só HTTPS" não consegue avisar quando o site não tem https.
+        let _ = webview2::attach_navigation_done(&view, id, self.proxy.clone());
+        // Opcional: sem ele a guarda de janelas só age pelo script dentro da página.
+        let _ = webview2::attach_user_initiated(&view, initiated);
         // Opcional: falta apenas em versões muito antigas do WebView2.
         let _ = webview2::enable_autofill(&view);
         // Também opcional: se falhar, o download ainda acontece, só que sem o painel.
@@ -525,6 +596,11 @@ impl App {
                     webview2::forget_find(&self.finders, id);
                     self.pages.remove(&id);
                 }
+                Effect::ShowPage { id, html } => {
+                    if let Some(page) = self.pages.get(&id) {
+                        let _ = page.view.load_html(&html);
+                    }
+                }
                 Effect::OpenFile(path) => open_file(&path),
                 Effect::ShowFile(path) => show_file(&path),
                 Effect::CancelDownload(id) => webview2::cancel_download(&self.operations, id),
@@ -596,6 +672,48 @@ impl App {
                     });
                 }
                 Effect::UpdateLists => self.update_lists(true),
+                Effect::UpdateCheck { manual } => {
+                    // Em outro fio. A procura automática espera um pouco, para não competir com a
+                    // abertura das abas.
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        if !manual {
+                            std::thread::sleep(Duration::from_secs(20));
+                        }
+                        let curl = updater::curl_path();
+                        let result = selfupdate::check(curl.as_deref(), update::repo());
+                        let _ = proxy.send_event(UserEvent::UpdateChecked { result, manual });
+                    });
+                }
+                Effect::UpdateDownload(release) => {
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let curl = updater::curl_path();
+                        let result = match selfupdate::exe() {
+                            Some(exe) => selfupdate::download(curl.as_deref(), &release, exe),
+                            None => Err("Não sei onde o programa está guardado.".to_string()),
+                        };
+                        let _ = proxy.send_event(UserEvent::UpdateDownloaded(result));
+                    });
+                }
+                Effect::UpdateRestart => {
+                    let outcome = match selfupdate::exe() {
+                        Some(exe) => selfupdate::restart(exe, update::version()),
+                        None => Err("não sei onde o programa está guardado.".to_string()),
+                    };
+                    match outcome {
+                        Ok(opened) => {
+                            if !opened {
+                                error_box("O Pluma foi atualizado, mas não consegui abri-lo de novo sozinho. Abra-o pelo atalho ou pelo arquivo.");
+                            }
+                            // a cópia nova espera esta terminar de fechar
+                            self.quit = true;
+                        }
+                        Err(error) => {
+                            let _ = self.proxy.send_event(UserEvent::UpdateInstallFailed(error));
+                        }
+                    }
+                }
                 Effect::ExtensionPickFile => {
                     // Em outro fio: a janela "Abrir" não trava o navegador.
                     let proxy = self.proxy.clone();
@@ -656,12 +774,36 @@ impl App {
                         let _ = page.view.evaluate_script(&script);
                     }
                 }
+                Effect::PageScript { id, script } => {
+                    if let Some(page) = self.pages.get(&id) {
+                        let _ = page.view.evaluate_script(&script);
+                    }
+                }
+                Effect::PipScript { id, script } => {
+                    if let Some(page) = self.pages.get(&id) {
+                        let _ = page.view.evaluate_script(&script);
+                    }
+                }
+                Effect::PipClick { id, x, y } => {
+                    if let Some(page) = self.pages.get(&id) {
+                        let proxy = self.proxy.clone();
+                        let report: Rc<dyn Fn(bool)> = Rc::new(move |ok| {
+                            if !ok {
+                                let _ = proxy.send_event(UserEvent::PipClickFailed(id));
+                            }
+                        });
+                        if webview2::click_page(&page.view, x, y, Rc::clone(&report)).is_err() {
+                            report(false);
+                        }
+                    }
+                }
                 Effect::ReloadEngine => {
                     // montar o motor (centenas de milhares de regras) não pode travar a janela
                     let proxy = self.proxy.clone();
                     let data = data_dir();
+                    let extras = self.browser.store.config.extra_lists;
                     std::thread::spawn(move || {
-                        let engine = Box::new(load_engine(&data));
+                        let engine = Box::new(load_engine(&data, extras));
                         let _ = proxy.send_event(UserEvent::Engine(engine));
                     });
                 }
@@ -712,7 +854,7 @@ impl App {
                     let _ = self.ui.evaluate_script(&script);
                 }
                 Effect::RefreshScriptlets => {
-                    let script = self.browser.shield.borrow().scriptlet_script();
+                    let script = self.browser.shield.borrow().page_script();
                     for page in self.pages.values_mut() {
                         let _ = webview2::set_scriptlets(
                             &page.view,
@@ -746,6 +888,7 @@ impl App {
                     let started = std::env::current_exe().is_ok_and(|exe| system::install_self(&exe));
                     if started {
                         // o instalador precisa do programa fechado para copiá-lo
+                        self.keep_exe = true;
                         self.quit = true;
                     } else {
                         error_box("Não consegui abrir o instalador.");
@@ -790,9 +933,17 @@ impl App {
             UserEvent::DefaultRegistered(ok) => self.browser.default_registered(ok),
             UserEvent::ImportFiles(kind, files) => self.browser.import_files(&kind, &files),
             UserEvent::PagePick(id, body) => self.browser.page_message(id, &body),
+            UserEvent::PipClickFailed(id) => self.browser.pip_click_failed(id),
             UserEvent::ExtensionFile(path) => self.browser.extension_file_chosen(&path),
             UserEvent::ExtensionInstalled(result) => self.browser.extension_installed(result),
             UserEvent::ExtensionPage(url) => self.browser.open_extension_page(&url, now),
+            UserEvent::Retarget(id, url) => self.browser.retarget(id, &url),
+            UserEvent::NavDone(id, ok) => self.browser.navigation_done(id, ok),
+            UserEvent::UpdateChecked { result, manual } => {
+                self.browser.update_checked(result, manual, wall_clock())
+            }
+            UserEvent::UpdateDownloaded(result) => self.browser.update_downloaded(result),
+            UserEvent::UpdateInstallFailed(error) => self.browser.update_install_failed(&error),
             UserEvent::Engine(engine) => {
                 self.browser.shield.borrow_mut().engine = *engine;
                 self.browser.apply_my_filters();
@@ -827,6 +978,8 @@ impl App {
         self.ask.enabled.set(self.browser.store.config.ask_download);
         self.block_notifications
             .set(self.browser.store.config.block_notifications);
+        self.popup_guard.set(self.browser.store.config.popup_guard);
+        self.https_only.set(self.browser.store.config.https_only);
         self.apply(effects);
     }
 
@@ -871,6 +1024,12 @@ impl App {
                 self.apply(effects);
             }
         }
+        // hora de procurar versão nova do Pluma? (só se a opção estiver ligada)
+        let effects = self.browser.update_poll(wall_clock());
+        if !effects.is_empty() {
+            self.unsaved = true;
+            self.apply(effects);
+        }
         if self.unsaved {
             self.browser.save();
             self.unsaved = false;
@@ -901,11 +1060,25 @@ pub fn run() {
         error_box(&format!("O Pluma encontrou um erro e vai fechar.\n\n{info}"));
     }));
 
+    selfupdate::init();
     // Uma janela só: se o Pluma já está aberto, entrega a ele o link e fecha esta cópia.
-    let address = std::env::args()
-        .nth(1)
-        .map(|arg| pluma_core::url::from_launch_argument(&arg));
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // Aberto pela atualização: a cópia antiga ainda está fechando, então espera ela sair antes de
+    // assumir a janela única (senão entregaria o pedido a quem está de saída).
+    let after_update = match arguments.iter().position(|a| a == selfupdate::AFTER_UPDATE) {
+        Some(index) => {
+            arguments.remove(index);
+            true
+        }
+        None => false,
+    };
+    let address = arguments
+        .first()
+        .map(|arg| pluma_core::url::from_launch_argument(arg));
     let _ = std::fs::create_dir_all(data_dir());
+    if after_update {
+        let _ = instance::wait_until_free(&data_dir(), Duration::from_secs(20));
+    }
     let server = match instance::start(&data_dir(), address.as_deref().unwrap_or(""), || unsafe {
         // quem acabou de ser chamado pelo usuário pode passar o direito de ir para a frente
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -934,6 +1107,21 @@ pub fn run() {
     app.server = Some(server);
     let effects = app.browser.start(address.as_deref(), 0);
     app.apply(effects);
+    // Depois de uma atualização (e na primeira vez): aba com as novidades. Quem veio abrir um
+    // link não é interrompido; as novidades aparecem na próxima abertura.
+    if address.is_none() {
+        let now = app.now();
+        let effects = app.browser.whats_new(now);
+        app.apply(effects);
+        app.unsaved = true;
+    }
+    // sobras da atualização anterior (programa antigo, downloads pela metade)
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(5));
+        if let Some(exe) = selfupdate::exe() {
+            selfupdate::cleanup(exe, update::version());
+        }
+    });
     app.check_default(true);
     if app.browser.store.config.auto_lists {
         app.update_lists(false);
@@ -983,6 +1171,13 @@ pub fn run() {
             app.operations.borrow_mut().clear();
             app.finders.borrow_mut().clear();
             app.pages.clear();
+            // Uma versão nova já baixada e conferida entra agora, para a próxima abertura já ser
+            // ela (se não houver nenhuma, ou se algo falhar, nada muda).
+            if !app.keep_exe {
+                if let Some(exe) = selfupdate::exe() {
+                    let _ = selfupdate::apply(exe, update::version());
+                }
+            }
             *control_flow = ControlFlow::Exit;
         }
     });

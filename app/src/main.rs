@@ -8,6 +8,8 @@ mod extensions;
 #[cfg(windows)]
 mod importer;
 #[cfg(windows)]
+mod selfupdate;
+#[cfg(windows)]
 mod system;
 #[cfg(windows)]
 mod updater;
