@@ -8,13 +8,18 @@ on:
     branches: [main, master]
     tags: ["v*"]
 
+# "write" só para publicar a versão nova (Releases) no final; o Pluma procura as atualizações lá.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      # O Pluma procura versões novas neste repositório (o seu, seja qual for o nome).
+      PLUMA_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
 
@@ -44,7 +49,11 @@ jobs:
                          'app/src/system.rs', 'app/src/instalar.ps1',
                          'core/src/instance.rs', 'core/src/defaults.rs',
                          'core/src/picker.rs', 'core/src/picker.js',
-                         'core/src/extensions.rs', 'app/src/extensions.rs') {
+                         'core/src/extensions.rs', 'app/src/extensions.rs',
+                         'core/src/guard.js', 'core/src/procedural.js', 'core/src/privacy.rs',
+                         'core/src/pip.js', 'core/src/pip.rs', 'core/src/update.rs',
+                         'core/src/browser/floating.rs', 'core/src/browser/updating.rs',
+                         'app/src/selfupdate.rs', 'VERSION', 'CHANGELOG.md') {
             if (-not (Test-Path -LiteralPath (Join-Path $raiz $f))) { $faltando += $f }
           }
           if ($faltando.Count -gt 0) {
@@ -114,6 +123,44 @@ jobs:
           Set-Content -LiteralPath dist/Pluma/Instalar-Pluma.bat -Encoding ASCII -Value ($cabecalho + "title Instalar o Pluma`r`n" + $chamada + "`r`n")
           Set-Content -LiteralPath dist/Pluma/Desinstalar-Pluma.bat -Encoding ASCII -Value ($cabecalho + "title Desinstalar o Pluma`r`ncd /d `"%TEMP%`"`r`n" + $chamada + " -Desinstalar`r`n")
           Compress-Archive -Path dist/Pluma -DestinationPath Pluma-windows.zip
+
+      # Publica a versão nova no GitHub (aba Releases) quando o número do arquivo VERSION ainda
+      # não foi publicado. É de lá que o Pluma instalado procura e baixa as atualizações: ele leva
+      # o pluma.exe, o pluma.exe.sha256 (para conferir o download) e o texto do CHANGELOG.md.
+      - name: Publicar a versão (Releases)
+        working-directory: ${{ env.PLUMA_ROOT }}
+        shell: pwsh
+        run: |
+          $versao = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          if ($versao -notmatch '^\d+\.\d+\.\d+$') { throw "O arquivo VERSION precisa ter só o número, como 0.2.1 (tem: $versao)" }
+          $tag = "v$versao"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "A versão $tag já está publicada. Para lançar uma nova, aumente o número em VERSION e escreva o que mudou em CHANGELOG.md."
+            exit 0
+          }
+          # o texto desta versão: a seção "## <versão>" do CHANGELOG.md
+          $notas = New-Object System.Collections.Generic.List[string]
+          $dentro = $false
+          foreach ($linha in (Get-Content -LiteralPath CHANGELOG.md -Encoding utf8)) {
+            if ($linha -match '^##\s+(\S+)') {
+              if ($dentro) { break }
+              if ($Matches[1] -eq $versao) { $dentro = $true }
+              continue
+            }
+            if ($dentro) { $notas.Add($linha) }
+          }
+          $texto = ($notas -join "`n").Trim()
+          if (-not $texto) { throw "O CHANGELOG.md não tem a seção '## $versao' com o que mudou." }
+          New-Item -ItemType Directory -Force -Path dist/release | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/release/notas.md'), $texto, [System.Text.UTF8Encoding]::new($false))
+          Copy-Item dist/Pluma/pluma.exe dist/release/pluma.exe
+          $hash = (Get-FileHash -LiteralPath dist/release/pluma.exe -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/release/pluma.exe.sha256'), "$hash  pluma.exe`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Host "SHA-256: $hash"
+          gh release create $tag dist/release/pluma.exe dist/release/pluma.exe.sha256 Pluma-windows.zip `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Pluma $versao" --notes-file dist/release/notas.md
+          if ($LASTEXITCODE -ne 0) { throw "Não consegui publicar a versão $tag." }
 
       - uses: actions/upload-artifact@v7
         with:
