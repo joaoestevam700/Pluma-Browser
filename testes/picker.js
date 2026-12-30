@@ -283,6 +283,66 @@ const PAGE = `<!doctype html><html><head><style>
     await page.close();
   }
 
+  // 13. nomes sorteados (como o #yfzuum do anúncio do exemplo) e quadros de outro site
+  {
+    const AD = 'https://ads.redepublicitaria.net';
+    const open13 = async html => {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.route('**/*', route => route.request().url().startsWith(AD)
+        ? route.fulfill({ contentType: 'text/html', body: '<p>anuncio</p>' })
+        : route.fulfill({ contentType: 'text/html', body: html }));
+      await page.goto('https://flix.exemplo.com/p');
+      await page.evaluate(() => {
+        window.sent = [];
+        Object.defineProperty(window, 'ipc', { value: { postMessage: m => window.sent.push(m) } });
+      });
+      return page;
+    };
+    const frames = `<style>body{margin:0}.r{height:30px}</style><div class="r">topo</div>
+      <div id="yfzuum"><div><iframe id="ad" src="${AD}/slot?x=1" width="300" height="250" style="border:0;display:block"></iframe></div></div>
+      <div id="wrapper-anuncio" style="margin-top:10px"><div><span id="miolo" style="display:block;height:30px;width:200px">texto</span></div></div>`;
+
+    // o quadro de outro site vira uma regra pelo endereço de quem o entrega, não pelo id sorteado
+    const page = await open13(frames);
+    await page.evaluate(script('t13', false));
+    await click(page, 100, 150); // dentro do quadro de 300x250
+    await page.keyboard.press('Enter');
+    const frame = (await page.evaluate(() => window.sent))[0].split('\t')[2];
+    assert.equal(frame, 'iframe[src*="redepublicitaria.net"]', frame);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('#ad')).display), 'none');
+    await page.close();
+
+    // um nome de verdade ("wrapper-anuncio") continua valendo
+    const second = await open13(frames);
+    await second.evaluate(script('t13b', false));
+    await click(second, 40, 305); // o texto de dentro de #wrapper-anuncio
+    await second.keyboard.press('Enter');
+    const inner = (await second.evaluate(() => window.sent))[0].split('\t')[2];
+    assert.equal(inner, '#miolo', inner);
+    await second.close();
+
+    const named = await open13(frames.replace('id="miolo"', ''));
+    await named.evaluate(script('t13n', false));
+    await click(named, 40, 305);
+    await named.keyboard.press('Enter');
+    const viaName = (await named.evaluate(() => window.sent))[0].split('\t')[2];
+    assert.ok(viaName.startsWith('#wrapper-anuncio'), viaName);
+    await named.close();
+
+    const third = await open13(frames);
+    await third.evaluate(script('t13c', false));
+    await third.evaluate(() => { document.querySelector('#ad').remove(); });
+    await third.evaluate(() => {
+      const d = document.querySelector('#yfzuum');
+      d.innerHTML = '<span style="display:block;height:40px;width:200px">oi</span>';
+    });
+    await click(third, 50, 50);
+    await third.keyboard.press('Enter');
+    const nameless = (await third.evaluate(() => window.sent))[0].split('\t')[2];
+    assert.ok(!nameless.includes('yfzuum'), 'id sorteado não entra na regra: ' + nameless);
+    await third.close();
+  }
+
   await browser.close();
   console.log('TUDO CERTO (picker)');
 })().catch(e => {

@@ -123,7 +123,7 @@ impl Browser {
     }
 
     /// Termina com um aviso para a pessoa (a faixa fica aberta mostrando-o).
-    fn pip_fail(&mut self, note: &str) -> Vec<Effect> {
+    pub(super) fn pip_fail(&mut self, note: &str) -> Vec<Effect> {
         self.pip.phase = Phase::Idle;
         self.pip.items.clear();
         self.pip.chosen = None;

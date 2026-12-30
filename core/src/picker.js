@@ -68,10 +68,25 @@
     if (/\d{4,}/.test(s)) return true;
     if (/^(active|open|opened|closed|show|shown|hide|hidden|visible|selected|current|focus|focused|hover|loaded|loading|disabled|enabled)$/i.test(s)) return true;
     var changes = 0;
+    var cases = 0;
     for (var i = 1; i < s.length; i++) {
       if (/\d/.test(s[i]) !== /\d/.test(s[i - 1])) changes++;
+      if (/[a-z]/.test(s[i - 1]) && /[A-Z]/.test(s[i])) cases++;
     }
-    return changes >= 3;
+    if (changes >= 3 || cases >= 5) return true;
+    return s.split(/[-_]/).some(gibberish);
+  }
+  // Palavras que sites usam em nomes de verdade: quem tem uma delas não é "sorteado".
+  var WORDS = /(ban|wrap|contain|content|head|foot|side|widget|butt|nav|promo|spons|slot|box|block|frame|play|video|imag|list|item|menu|main|page|text|titl|link|logo|search|form|input|modal|popup|card|grid|row|col|sect|artic|post|comm|soci|shar|top|left|right|bott|inner|outer|hold|area|zone|panel|stage|layout|body|site|app|root|view|hero|thumb|float|sticky|fixed|overlay|adver|sky|leader|rect|mobile|desk|wide|narrow|mid|center|group|tab|bar|bread|crumb|load|more|read|related|trend|news|stor|cover|wall|label|name|date|time|author|tag|categ|filter|sort|drop|down|toggle|switch|check|radio|select|option|field|error|warn|alert|notice|toast|badge|icon|avatar|profile|user|login|sign|cart|shop|price|prod|offer|deal|sale|gallery|slide|carous|scroll|spinner|embed|clear|flex|inline|table|cell|span|font|color|size|small|large|full|half|first|last|next|prev|back|forward|home|about|contact|help|terms|policy|privacy|cookie|consent|anchor|press|script|string|strong|board|bill)/;
+  // Nome de uma palavra só, comprido, sem vogais suficientes e sem nenhuma palavra conhecida
+  // (como "yfzuum"): quase sempre é gerado por script e muda a cada visita. Errar para este lado
+  // só faz o Pluma escolher outro jeito de apontar para o elemento.
+  function gibberish(token) {
+    if (!/^[A-Za-z]{5,}$/.test(token)) return false;
+    var t = token.toLowerCase();
+    if (WORDS.test(t)) return false;
+    var vowels = (t.match(/[aeiou]/g) || []).length;
+    return vowels / t.length <= 0.34 || /[^aeiou]{4,}/.test(t);
   }
   function esc(s) {
     return window.CSS && CSS.escape ? CSS.escape(s) : s.replace(/[^A-Za-z0-9_-]/g, '\\$&');
@@ -115,7 +130,32 @@
   function weak(sel) {
     return !/[.#\[]/.test(sel);
   }
+  function rootOf(host) {
+    var labels = host.split('.');
+    var n = labels.length;
+    if (n <= 2) return host;
+    var long = labels[n - 1].length === 2 && /^(co|com|org|net|gov|edu|ac|or|ne|go)$/.test(labels[n - 2]);
+    return labels.slice(long ? -3 : -2).join('.');
+  }
+  // Quadro de anúncio de outro site: o endereço de quem o entrega (que não muda) vale mais
+  // que a caixa em volta (que costuma ter nome sorteado a cada visita).
+  function frameSelector(el) {
+    if (el.localName !== 'iframe') return '';
+    var url;
+    try {
+      url = new URL(el.getAttribute('src') || '', doc.baseURI);
+    } catch (e) {
+      return '';
+    }
+    if (!/^https?:$/.test(url.protocol)) return '';
+    var host = url.hostname.toLowerCase();
+    if (!/^[a-z0-9.-]+$/.test(host) || rootOf(host) === rootOf(location.hostname.toLowerCase())) return '';
+    var sel = 'iframe[src*="' + rootOf(host) + '"]';
+    return el.matches(sel) ? sel : '';
+  }
   function selectorFor(el) {
+    var byFrame = frameSelector(el);
+    if (byFrame) return byFrame;
     var tail = '';
     var cur = el;
     for (var depth = 0; cur && cur !== root && depth < 8; depth++) {

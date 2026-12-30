@@ -16,19 +16,34 @@ const STUBS = `
 (function () {
   var current = null;
   window.__pipLog = [];
-  Object.defineProperty(document, 'pictureInPictureEnabled', { value: true, configurable: true });
+  Object.defineProperty(document, 'pictureInPictureEnabled', { value: location.hostname !== 'nopip.test', configurable: true });
   Object.defineProperty(document, 'pictureInPictureElement', { get: function () { return current; }, configurable: true });
   HTMLVideoElement.prototype.requestPictureInPicture = function () {
     var video = this;
+    var name = video.id || (video.srcObject ? 'cópia' : '?');
+    if (video.disablePictureInPicture) {
+      window.__pipLog.push('recusou: ' + name);
+      return Promise.reject(new DOMException('o site proibiu', 'InvalidStateError'));
+    }
     if (!navigator.userActivation.isActive) {
-      window.__pipLog.push('sem gesto: ' + video.id);
+      window.__pipLog.push('sem gesto: ' + name);
       return Promise.reject(new DOMException('precisa de gesto', 'NotAllowedError'));
     }
     current = video;
-    window.__pipLog.push('flutuou: ' + video.id);
+    window.__pipLog.push('flutuou: ' + name);
     return Promise.resolve({});
   };
-  document.exitPictureInPicture = function () { window.__pipLog.push('saiu'); current = null; return Promise.resolve(); };
+  // vídeos de teste com cópia ao vivo (captureStream) e vídeos "protegidos" (DRM)
+  HTMLVideoElement.prototype.captureStream = function () {
+    if (this.hasAttribute('data-nocapture')) throw new DOMException('sem captura', 'NotSupportedError');
+    var canvas = document.createElement('canvas');
+    canvas.width = 64; canvas.height = 36;
+    var ctx = canvas.getContext('2d'), n = 0;
+    setInterval(function () { ctx.fillStyle = 'hsl(' + (n++ * 9 % 360) + ',80%,50%)'; ctx.fillRect(0, 0, 64, 36); }, 50);
+    return canvas.captureStream(20);
+  };
+  Object.defineProperty(HTMLMediaElement.prototype, 'mediaKeys', { get: function () { return this.hasAttribute('data-drm') ? {} : null; }, configurable: true });
+  document.exitPictureInPicture = function () { window.__pipLog.push('saiu'); var was = current; current = null; if (was) was.dispatchEvent(new Event('leavepictureinpicture')); return Promise.resolve(); };
   Object.defineProperty(HTMLMediaElement.prototype, 'paused', { get: function () { return !this.hasAttribute('data-playing'); }, configurable: true });
   Object.defineProperty(HTMLMediaElement.prototype, 'readyState', { get: function () { return this.hasAttribute('data-playing') ? 4 : 0; }, configurable: true });
   Object.defineProperty(HTMLVideoElement.prototype, 'videoWidth', { get: function () { return +(this.getAttribute('data-vw') || 0); }, configurable: true });
@@ -49,13 +64,19 @@ const PAGES = {
     ${VIDEO('v-main', 640, 360, 'data-playing data-vw="1280" data-vh="720" aria-label="Vídeo principal"')}
     ${VIDEO('v-paused', 320, 180, 'src="data:video/webm;base64,AAAA" data-vw="640" data-vh="360"')}
     ${VIDEO('v-tiny', 50, 30, 'data-playing')}
-    ${VIDEO('v-off', 400, 220, 'data-playing disablepictureinpicture')}
+    ${VIDEO('v-off', 400, 220, 'data-playing data-vw="800" data-vh="450" disablepictureinpicture')}
+    ${VIDEO('v-locked', 360, 200, 'data-playing data-vw="800" data-vh="450" disablepictureinpicture')}
+    ${VIDEO('v-drm', 340, 190, 'data-playing data-vw="800" data-vh="450" data-drm disablepictureinpicture')}
     ${VIDEO('v-empty', 400, 220)}
     <iframe id="same" src="https://p1.test/frame-a" style="width:640px;height:360px;border:0;display:block"></iframe>
     <div style="height:1400px">espaço</div>
     <iframe id="cross" src="https://ext.test/frame-b" style="width:640px;height:420px;border:3px solid red;display:block"></iframe>
     <div style="height:800px">fim</div>
     <script>
+      // o site trava a marca de um jeito que não dá para tirar (a propriedade fica sempre true)
+      ['v-locked', 'v-drm'].forEach(function (id) {
+        Object.defineProperty(document.getElementById(id), 'disablePictureInPicture', { get: function () { return true; }, set: function () {} });
+      });
       window.pageSaw = [];
       document.getElementById('v-main').addEventListener('click', function () { window.pageSaw.push('click no vídeo'); });
       window.addEventListener('message', function (e) { window.pageSaw.push('msg'); });
@@ -65,6 +86,7 @@ const PAGES = {
     ${VIDEO('v-cross', 480, 240, 'data-playing data-vw="1920" data-vh="1080"')}
     <iframe id="deep" src="https://deep.test/frame-c" style="width:300px;height:160px;border:0;display:block"></iframe></body>`,
   'deep.test/frame-c': `<!doctype html><body style="margin:0">${VIDEO('v-deep', 280, 150, 'data-playing data-vw="640" data-vh="360"')}</body>`,
+  'nopip.test/': `<!doctype html><title>quadro proibido</title><body style="margin:0">${VIDEO('v-nopip', 400, 220, 'data-playing data-vw="800" data-vh="450"')}</body>`,
   'empty.test/': `<!doctype html><title>sem vídeo</title><p>nada aqui</p>`,
 };
 
@@ -121,17 +143,18 @@ async function step(name, fn) {
   await step('o botão acha os vídeos da página e dos quadros, os que tocam primeiro', async () => {
     found = await scan();
     const names = found.result.items.map(i => i.t + '|' + i.f + '|' + i.p.join('.') + '|' + i.i);
-    assert.equal(found.result.items.length, 5, JSON.stringify(found.result.items));
-    // tocando primeiro; entre os que tocam, o maior primeiro (v-main 640x360, v-same 480x270, v-cross 480x240, v-deep 280x150)
-    assert.deepEqual(found.result.items.map(i => i.on), [true, true, true, true, false]);
+    assert.equal(found.result.items.length, 8, JSON.stringify(found.result.items));
+    // tocando primeiro; entre os que tocam, o maior primeiro (main 640x360, same 480x270, cross 480x240, off 400x220,
+    // locked 360x200, drm 340x190, deep 280x150); os vídeos que o site marcou como proibidos entram na lista também
+    assert.deepEqual(found.result.items.map(i => i.on), [true, true, true, true, true, true, true, false]);
     assert.equal(found.result.items[0].t, 'Vídeo principal');
     assert.deepEqual([found.result.items[0].w, found.result.items[0].h], [1280, 720], 'tamanho do vídeo, não da caixa');
     assert.deepEqual(found.result.items[1].p, [0], 'quadro do mesmo site');
     assert.equal(found.result.items[2].f, 'ext.test', 'quadro de outro site');
     assert.deepEqual(found.result.items[2].p, [1]);
-    assert.deepEqual(found.result.items[3].p, [1, 0], 'quadro dentro de quadro');
-    assert.equal(found.result.items[4].on, false, 'o pausado vem por último');
-    assert.equal(found.result.off, 1, 'um vídeo que o site proíbe é contado à parte');
+    assert.deepEqual(found.result.items[6].p, [1, 0], 'quadro dentro de quadro');
+    assert.equal(found.result.items[7].on, false, 'o pausado vem por último');
+    assert.equal(found.result.off, 0, 'vídeo marcado pelo site como proibido continua na lista: a marca sai na hora de flutuar');
     assert.ok(names.every(n => !n.includes('v-tiny')), 'vídeo pequeno demais não entra');
     assert.deepEqual(errors, []);
   });
@@ -193,12 +216,51 @@ async function step(name, fn) {
 
   await step('vídeo num quadro dentro de outro quadro de outro site', async () => {
     await page.evaluate(() => window.scrollTo(0, 0));
-    await floatVia(found.result.items[3], 'flutuou: v-deep');
+    await floatVia(found.result.items[6], 'flutuou: v-deep');
   });
 
   await step('vídeo parado também pode ser escolhido', async () => {
     await page.evaluate(() => window.scrollTo(0, 0));
-    await floatVia(found.result.items[4], 'flutuou: v-paused');
+    await floatVia(found.result.items[7], 'flutuou: v-paused');
+  });
+
+  await step('vídeo que o site marcou como proibido: a marca sai e ele flutua', async () => {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    assert.equal(await page.evaluate(() => document.getElementById('v-off').hasAttribute('disablepictureinpicture')), true);
+    await floatVia(found.result.items[3], 'flutuou: v-off');
+    assert.equal(await page.evaluate(() => document.getElementById('v-off').hasAttribute('disablepictureinpicture')), false, 'a marca foi tirada');
+  });
+
+  await step('marca travada pelo site (sem como tirar), vídeo sem proteção: flutua uma cópia ao vivo e o som fica na página', async () => {
+    await page.evaluate(() => {
+      window.scrollTo(0, 0);
+      window.__paused = 0;
+      document.getElementById('v-locked').pause = function () { window.__paused++; };
+    });
+    await floatVia(found.result.items[4], 'flutuou: cópia');
+    const state = await page.evaluate(() => {
+      const copy = [...document.querySelectorAll('video')].find(v => v.srcObject);
+      const info = { copy: !!copy, copyMuted: copy.muted, originalMuted: document.getElementById('v-locked').muted };
+      copy.dispatchEvent(new Event('pause'));
+      info.paused = window.__paused;
+      return info;
+    });
+    assert.deepEqual(state, { copy: true, copyMuted: true, originalMuted: false, paused: 1 }, 'pausar na janelinha pausa o vídeo da página');
+    await page.evaluate(() => document.exitPictureInPicture());
+    await log();
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll('video')].filter(v => v.srcObject).length), 0, 'a cópia some quando a janelinha fecha');
+  });
+
+  await step('marca travada e vídeo protegido (DRM): não finge que deu certo, avisa o motivo', async () => {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const item = found.result.items[5];
+    const token = nextToken();
+    await page.evaluate(([t, p, i]) => window.__plumaPip.arm(t, p, i), [token, item.p, item.i]);
+    const ready = await reply(token, 'ready');
+    await page.mouse.click(ready.x + ready.w / 2, ready.y + ready.h / 2);
+    assert.deepEqual(await reply(token, 'done'), { ok: false, why: 'protected' });
+    assert.deepEqual(await log(), []);
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll('video')].filter(v => v.srcObject).length), 0, 'nenhuma cópia ficou na página');
   });
 
   await step('armado e ninguém clica: expira, sem flutuar e sem deixar a página presa', async () => {
@@ -252,6 +314,16 @@ async function step(name, fn) {
     assert.deepEqual(await log(), ['flutuou: v-cross']);
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     assert.deepEqual(await log(), [], 'o botão some depois de usado');
+  });
+
+  await step('quadro em que o site proíbe PiP por política de permissões: contado como proibido', async () => {
+    const other = await context.newPage();
+    await other.exposeFunction('__ipc', m => messages.push(m));
+    await other.goto('https://nopip.test/');
+    const token = nextToken();
+    await other.evaluate(t => window.__plumaPip.scan(t), token);
+    assert.deepEqual(await reply(token, 'scan'), { items: [], off: 1 });
+    await other.close();
   });
 
   await step('página sem vídeo: lista vazia, sem erro', async () => {

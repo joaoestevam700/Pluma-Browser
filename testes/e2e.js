@@ -143,7 +143,7 @@ async function run(effect) {
     case 'open-file': case 'show-file': case 'cancel-download': case 'pause-download': case 'resume-download':
     case 'extension-pick-file': case 'extension-archive': case 'extension-download': case 'extension-add': case 'extension-remove': case 'extension-enable': case 'extension-open': case 'extensions-folder':
     case 'pip-script': case 'pip-click': case 'update-check': case 'update-download': case 'update-restart':
-    case 'find-start': case 'find-step': case 'find-stop': case 'set-zoom': case 'import-bookmarks': case 'refresh-scriptlets': case 'update-lists': case 'make-default': case 'install-self':
+    case 'find-start': case 'find-step': case 'find-stop': case 'set-zoom': case 'import-bookmarks': case 'refresh-scriptlets': case 'update-lists': case 'make-default': case 'install-self': case 'window': case 'quit':
       log.actions.push(effect); return;
     // o campo de busca só existe depois do redesenho da barra (a parte do Windows faz igual)
     case 'focus-find': focusFind = true; return;
@@ -343,11 +343,94 @@ const step = text => console.log('ok -', text);
   await send('default-status', 1);
   await until('virou o padrão', async () => (await ui.textContent('#make-default')) === 'É o padrão' && (await ui.locator('#make-default').isDisabled()));
   assert.equal(await ui.locator('.setting small', { hasText: 'Definir como padrão' }).count(), 0);
+  // botões da barra: esconder e mostrar de novo (voltar, recarregar, endereço e configurações não têm caixa)
+  assert.deepEqual(state.hiddenButtons, []);
+  assert.equal(await ui.locator('#pip').isVisible(), true);
+  assert.equal(await ui.locator('#tb-pip').isChecked(), true);
+  assert.equal(await ui.locator('#tb-settings, #tb-back, #tb-reload, #tb-address').count(), 0, 'o essencial não pode ser escondido');
+  await ui.click('#tb-pip');
+  await ui.click('#tb-extensions');
+  await ui.click('#tb-shield');
+  await until('botões escondidos', async () => state.hiddenButtons.join() === 'extensions,pip,shield'
+    && !(await ui.locator('#pip').isVisible()) && !(await ui.locator('#ext-button').isVisible()) && !(await ui.locator('#shield').isVisible()));
+  assert.equal(await ui.locator('#reader').isVisible(), true, 'os outros continuam');
+  assert.equal(await ui.locator('#settings').isVisible(), true);
+  await screenshot('botoes-escondidos');
+  await ui.click('#tb-pip');
+  await ui.click('#tb-extensions');
+  await ui.click('#tb-shield');
+  await until('botões de volta', async () => state.hiddenButtons.length === 0
+    && (await ui.locator('#pip').isVisible()) && (await ui.locator('#ext-button').isVisible()) && (await ui.locator('#shield').isVisible()));
+  // botão direito: só caixas de texto têm o menu do sistema (copiar/colar); o resto da barra não
+  const menuAllowed = selector => ui.evaluate(sel => {
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    document.querySelector(sel).dispatchEvent(event);
+    return !event.defaultPrevented;
+  }, selector);
+  assert.equal(await menuAllowed('#address'), true, 'endereço: menu de copiar e colar');
+  assert.equal(await menuAllowed('#find-text'), true, 'busca: menu de copiar e colar');
+  assert.equal(await menuAllowed('#reader'), false, 'botão: sem menu');
+  assert.equal(await menuAllowed('#tb-pip'), false, 'caixa de marcar: sem menu');
+  assert.equal(await menuAllowed('.setting'), false, 'configurações: sem menu fora das caixas de texto');
+  step('botão direito na barra: menu do sistema só nas caixas de texto');
+  step('botões da barra: esconder, mostrar de novo, e o essencial nunca some');
+
   await ui.click('#install-self');
   assert.equal(log.actions.at(-1).t, 'install-self');
   await ui.keyboard.press('Escape');
   await until('painel fechado', () => state.panel === '');
   step('configurações, listas de bloqueio, notificações, navegador padrão, instalar e tecla Esc');
+
+  // barra de título do Pluma: só aparece quando o app criou a janela sem a barra do Windows
+  assert.equal(await ui.locator('#winctl').isVisible(), false, 'com a barra do Windows não há botões de janela na linha das abas');
+  assert.equal(await ui.locator('.edge.n').isVisible(), false);
+  await ui.evaluate(() => window.Pluma.frameless(true));
+  assert.equal(await ui.locator('#winctl').isVisible(), true);
+  const tbStrip = await ui.locator('#strip').boundingBox();
+  const tbControls = await ui.locator('#winctl').boundingBox();
+  assert.ok(Math.abs(tbControls.y - tbStrip.y) < 1 && Math.abs(tbControls.height - tbStrip.height) < 1, 'os botões ocupam a altura da linha das abas');
+  assert.ok(tbControls.x + tbControls.width >= tbStrip.x + tbStrip.width - 1, 'no canto direito');
+  const tbTabs = await ui.locator('#tabs').boundingBox();
+  assert.ok(tbTabs.x + tbTabs.width <= tbControls.x + 1, 'as abas não passam por baixo dos botões');
+  const actionsBefore = log.actions.length;
+  await ui.click('#win-min');
+  await ui.click('#win-max');
+  await ui.click('#strip', { position: { x: Math.round(tbControls.x - 14), y: 20 }, clickCount: 2 });
+  await ui.click('#win-close');
+  await until('pedidos à janela', () => log.actions.slice(actionsBefore).filter(a => a.t === 'window').length >= 4 && log.actions.some(a => a.t === 'quit'));
+  // botões: minimizar e maximizar; faixa vazia: o primeiro aperto arrasta, o segundo (duplo clique) maximiza
+  assert.deepEqual(log.actions.slice(actionsBefore).filter(a => a.t === 'window').map(a => a.action).slice(0, 4),
+    ['Minimize', 'ToggleMaximize', 'Drag', 'ToggleMaximize']);
+  // arrastar a faixa vazia pede o arrasto; clicar numa aba, não
+  await new Promise(r => setTimeout(r, 1000)); // para o próximo aperto não contar como duplo clique
+  const dragsBefore = log.actions.filter(a => a.t === 'window' && a.action === 'Drag').length;
+  const freeX = tbControls.x - 14;
+  assert.equal(await ui.evaluate(([x, y]) => document.elementFromPoint(x, y).id, [freeX, 20]), 'strip', 'ponto livre da faixa');
+  await ui.mouse.move(freeX, tbStrip.y + 20);
+  await ui.mouse.down();
+  await ui.mouse.up();
+  await until('arrasto pedido', () => log.actions.filter(a => a.t === 'window' && a.action === 'Drag').length === dragsBefore + 1);
+  await ui.click('.tab.active .name');
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(log.actions.filter(a => a.t === 'window' && a.action === 'Drag').length, dragsBefore + 1, 'clicar na aba não arrasta a janela');
+  // bordas de cima: redimensionar; com a janela maximizada elas somem
+  await ui.click('.edge.n', { force: true });
+  await until('redimensionar pedido', () => log.actions.some(a => a.t === 'window' && a.action === 'Resize("n")'));
+  await ui.evaluate(() => window.Pluma.maximized(true));
+  assert.equal(await ui.locator('.edge.n').isVisible(), false, 'maximizada: sem bordas de redimensionar');
+  assert.equal(await ui.getAttribute('#win-max', 'title'), 'Restaurar');
+  await ui.evaluate(() => window.Pluma.maximized(false));
+  assert.equal(await ui.getAttribute('#win-max', 'title'), 'Maximizar');
+  // a mesma faixa com as abas na vertical: os botões ficam no canto da janela
+  await send('cmd', 'vertical\t1');
+  await until('abas na vertical', () => state.vertical === true);
+  const vertical = await ui.locator('#winctl').boundingBox();
+  assert.ok(vertical.y < 1 && vertical.x + vertical.width >= WIDTH - 1, 'canto de cima à direita');
+  assert.equal(await ui.locator('#new').isVisible(), true);
+  await send('cmd', 'vertical\t0');
+  await until('abas em cima de novo', () => state.vertical === false);
+  await ui.evaluate(() => window.Pluma.frameless(false));
+  step('barra de título do Pluma: botões na linha das abas, arrastar, bordas e abas na vertical');
 
   // link vindo de outro programa (o Pluma é o navegador padrão)
   const tabsBefore = (await ui.locator('.tab').count());
@@ -532,12 +615,34 @@ const step = text => console.log('ok -', text);
   await until('aba nova fechada', async () => state.url === 'https://noticias.exemplo.com/');
   step('imagem sobre imagem: procurar, escolher entre vários, tocando vai direto, clique no centro, falha explicada');
 
+  // traduzir a página inteira (botão direito ou F8): troca pelo endereço do tradutor e volta ao original
+  const originalPage = state.url;
+  assert.equal(originalPage, 'https://noticias.exemplo.com/');
+  await send('cmd', 'translate');
+  await until('tradução pedida', () => state.translated === true
+    && /^https:\/\/noticias-exemplo-com\.translate\.goog\/\?.*_x_tr_tl=pt&/.test(state.url));
+  await send('cmd', 'translate-undo');
+  await until('original de volta', () => state.translated === false && state.url === originalPage);
+  await ui.click('#settings');
+  await until('configurações (idioma)', () => ui.locator('#translate-lang').count().then(n => n === 1));
+  assert.equal(await ui.locator('#translate-lang').inputValue(), 'pt');
+  assert.ok((await ui.locator('#translate-lang option').count()) >= 10, 'lista de idiomas');
+  await ui.selectOption('#translate-lang', 'ja');
+  await until('idioma trocado', () => state.translateLang === 'ja');
+  await ui.keyboard.press('Escape');
+  await until('painel fechado', () => state.panel === '');
+  await send('cmd', 'translate');
+  await until('traduz para o idioma escolhido', () => /_x_tr_tl=ja&/.test(state.url));
+  await send('cmd', 'translate-undo');
+  await until('original de novo', () => state.url === originalPage);
+  step('traduzir a página inteira: vai para o tradutor no idioma escolhido e volta ao original');
+
   // ----- atualização do próprio Pluma -----
   await ui.click('#settings');
   await until('configurações (atualização)', () => ui.locator('#update-main').count().then(n => n === 1));
   assert.equal(state.autoUpdate, true, 'atualização automática começa ligada');
   assert.equal(await ui.textContent('#update-main'), 'Procurar agora');
-  assert.match(await ui.textContent('.setting:has(#update-main)'), /Você está na versão 0\.2\.0\./);
+  assert.match(await ui.textContent('.setting:has(#update-main)'), /Você está na versão 0\.3\.0\./);
   assert.equal(await ui.locator('#auto-update').isChecked(), true);
   await ui.click('#auto-update');
   await until('automática desligada', () => state.autoUpdate === false);
@@ -548,7 +653,7 @@ const step = text => console.log('ok -', text);
   await until('procurando', async () => (await ui.textContent('#update-main')) === 'Procurando…' && (await ui.locator('#update-main').isDisabled()));
   assert.deepEqual(updChecks().at(-1), { t: 'update-check', manual: true });
   // sem versão nova
-  await send('update-checked', 1, '0.2.0', 100);
+  await send('update-checked', 1, '0.3.0', 100);
   await until('já é a mais recente', () => ui.locator('.setting small', { hasText: 'já está na versão mais recente' }).count().then(n => n === 1));
   assert.equal(state.context.kind, '', 'sem versão nova a faixa não aparece');
   // erro (repositório privado)
@@ -586,7 +691,7 @@ const step = text => console.log('ok -', text);
   await screenshot('atualizacao-configuracoes');
   await until('falha na troca explicada', async () => (await ui.textContent('#update-main')) === 'Atualizar agora' && (await ui.locator('.setting small', { hasText: 'Não consegui trocar o programa' }).count()) === 1);
   await ui.click('#update-news');
-  await until('histórico de mudanças aberto', async () => (await page().textContent('body')).includes('0.2.0'));
+  await until('histórico de mudanças aberto', async () => (await page().textContent('body')).includes('0.3.0'));
   await ui.keyboard.press('Escape');
   await until('painel fechado de novo', () => state.panel === '');
   // procura automática: só quando a opção está ligada e já passou o tempo

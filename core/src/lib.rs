@@ -19,6 +19,7 @@ pub mod shield;
 pub mod shortcuts;
 pub mod store;
 pub mod text;
+pub mod translate;
 pub mod update;
 pub mod url;
 pub mod zoom;

@@ -82,6 +82,7 @@ fn effect_json(browser: &Browser, effect: &Effect) -> String {
         Effect::UpdateLists => "{\"t\":\"update-lists\"}".into(),
         Effect::MakeDefault => "{\"t\":\"make-default\"}".into(),
         Effect::InstallSelf => "{\"t\":\"install-self\"}".into(),
+        Effect::Window(action) => format!("{{\"t\":\"window\",\"action\":{}}}", json(&format!("{action:?}"))),
         Effect::PickElement { id, script } => {
             format!("{{\"t\":\"pick-element\",\"id\":{id},\"script\":{}}}", json(script))
         }

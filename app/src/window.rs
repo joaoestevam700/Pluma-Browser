@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use pluma_core::adblock::Engine;
-use pluma_core::browser::{Area, Browser, Effect, Id};
+use pluma_core::browser::{Area, Browser, Effect, Id, WindowAction};
 use pluma_core::downloads::DownloadState;
 use pluma_core::browser::Panel;
 use pluma_core::import;
@@ -24,8 +24,8 @@ use pluma_core::update::{self, Release};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
-use tao::platform::windows::WindowExtWindows;
-use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Fullscreen, Icon, ResizeDirection, Window, WindowBuilder};
 use windows::core::HSTRING;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, MB_ICONERROR, MB_OK,
@@ -40,12 +40,15 @@ use wry::{
 use crate::{dialogs, extensions, importer, selfupdate, system, updater, webview2};
 
 /// Todas as páginas precisam usar os mesmos argumentos. A lista padrão do `wry` também
-/// desliga o SmartScreen (proteção contra golpes); aqui ele fica ligado.
-const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
+/// desliga o SmartScreen (proteção contra golpes); aqui ele fica ligado. Além dos dois recursos
+/// que o `wry` já desliga, ficam de fora três que gastam memória e rede sem a pessoa pedir:
+/// o carregamento antecipado de páginas (`Prerender2`), a procura por aparelhos de Cast
+/// (`MediaRouter`) e as dicas de otimização baixadas em segundo plano (`OptimizationHints`).
+const BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,Prerender2,MediaRouter,OptimizationHints";
 /// Com a opção "Economia de memória": páginas do mesmo site dividem um processo e as páginas
 /// já vistas não ficam guardadas na memória para o botão Voltar.
-const LOW_MEMORY_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache --process-per-site";
+const LOW_MEMORY_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,Prerender2,MediaRouter,OptimizationHints,BackForwardCache --process-per-site";
 
 fn browser_args(low_memory: bool) -> String {
     (if low_memory { LOW_MEMORY_ARGS } else { BROWSER_ARGS }).to_string()
@@ -145,6 +148,14 @@ struct App {
     ask: webview2::Ask,
     /// Recusar pedidos de notificação dos sites (cópia da configuração, lida pelas páginas).
     block_notifications: Rc<Cell<bool>>,
+    /// Idioma de "Traduzir esta página" no botão direito (cópia da configuração).
+    translate_language: Rc<RefCell<String>>,
+    /// A janela está minimizada (as páginas passam para o nível de memória baixo).
+    minimized: Cell<bool>,
+    /// O Pluma desenha a própria barra de título (a janela foi criada sem a do Windows).
+    frameless: bool,
+    /// Último estado "maximizada" que a barra foi avisada (para não avisar a cada pixel).
+    told_maximized: Cell<Option<bool>>,
     /// Janelas que o site abre sem clique do usuário são recusadas (cópia da configuração).
     popup_guard: Rc<Cell<bool>>,
     /// Modo "só HTTPS" (cópia da configuração, lida pela página a cada navegação).
@@ -317,12 +328,22 @@ impl App {
         let extras = store.config.extra_lists;
         let browser = Browser::new(store, Shield::new(load_engine(&data, extras)));
 
-        let window = WindowBuilder::new()
+        // Botões de minimizar, maximizar e fechar na linha das abas: o Pluma tira a barra do
+        // Windows (mantendo sombra e bordas para redimensionar) e desenha a dele. Quem preferir a
+        // do Windows liga a opção nas configurações ou abre o Pluma com `--barra-do-windows`.
+        let frameless = !browser.store.config.native_titlebar
+            && !std::env::args().any(|arg| arg == "--barra-do-windows");
+        let mut window_builder = WindowBuilder::new()
             .with_title("Pluma")
             .with_inner_size(LogicalSize::new(1200.0, 800.0))
             .with_min_inner_size(LogicalSize::new(520.0, 360.0))
-            .with_window_icon(icon())
-            .build(event_loop)?;
+            .with_window_icon(icon());
+        if frameless {
+            window_builder = window_builder
+                .with_decorations(false)
+                .with_undecorated_shadow(true);
+        }
+        let window = window_builder.build(event_loop)?;
         let proxy = event_loop.create_proxy();
         let mut context = WebContext::new(Some(data.join("perfil")));
 
@@ -335,7 +356,8 @@ impl App {
             .with_additional_browser_args(args.clone())
             .with_browser_extensions_enabled(extensions_on)
             .with_browser_accelerator_keys(false)
-            .with_default_context_menus(false)
+            // o menu do sistema só aparece em caixas de texto (a barra filtra o resto no `contextmenu`)
+            .with_default_context_menus(true)
             // a barra nunca pode sair dela mesma: só ela manda comandos ao navegador
             .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -345,6 +367,10 @@ impl App {
             .with_html(include_str!("../../ui/toolbar.html"));
         if let Some(area) = ui_area {
             builder = builder.with_bounds(rect(area));
+        }
+        // a barra só desenha os botões da janela quando o Pluma tirou a barra do Windows
+        if frameless {
+            builder = builder.with_initialization_script("window.__frameless = true;");
         }
         let ui = builder.build_as_child(&window)?;
         webview2::attach_shortcuts(&ui, proxy.clone())?;
@@ -359,6 +385,7 @@ impl App {
         let ask_download = browser.store.config.ask_download;
         let block_notifications = Rc::new(Cell::new(browser.store.config.block_notifications));
         let popup_guard = Rc::new(Cell::new(browser.store.config.popup_guard));
+        let translate_language = Rc::new(RefCell::new(browser.store.config.translate_lang.clone()));
         let https_only = Rc::new(Cell::new(browser.store.config.https_only));
         // downloads guardados da última vez já usam os primeiros números
         let first_download = browser.download_id_floor();
@@ -381,6 +408,10 @@ impl App {
                 owner,
             },
             block_notifications,
+            translate_language,
+            minimized: Cell::new(false),
+            frameless,
+            told_maximized: Cell::new(None),
             popup_guard,
             https_only,
             args,
@@ -536,6 +567,8 @@ impl App {
         let _ = webview2::attach_permissions(&view, Rc::clone(&self.block_notifications));
         // Também opcional: sem ele a tela dividida só troca de lado pela lista de abas.
         let _ = webview2::attach_focus(&view, id, self.proxy.clone());
+        // Também opcional: sem ele o botão direito fica só com o menu do próprio WebView2.
+        let _ = webview2::attach_context_menu(&view, Rc::clone(&self.translate_language), self.proxy.clone());
         Ok(Page {
             view,
             url,
@@ -543,15 +576,46 @@ impl App {
         })
     }
 
+    /// Páginas à vista usam o nível normal de memória; as escondidas (e todas, com a janela
+    /// minimizada) o nível baixo, que o Chromium aproveita para devolver memória ao Windows.
+    fn memory_levels(&self) {
+        let shown = self.browser.visible_tabs();
+        let minimized = self.minimized.get();
+        for (other, page) in &self.pages {
+            let _ = page.view.set_memory_usage_level(if shown.contains(other) && !minimized {
+                MemoryUsageLevel::Normal
+            } else {
+                MemoryUsageLevel::Low
+            });
+        }
+    }
+
     fn layout(&self) {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             // janela minimizada: esconder tudo economiza processador e memória
             let _ = self.ui.set_visible(false);
+            let _ = self.ui.set_memory_usage_level(MemoryUsageLevel::Low);
             for page in self.pages.values() {
                 let _ = page.view.set_visible(false);
+                let _ = page.view.set_memory_usage_level(MemoryUsageLevel::Low);
             }
+            self.minimized.set(true);
             return;
+        }
+        if self.frameless {
+            // o botão de maximizar vira "restaurar" (e as bordas de cima somem) com a janela cheia
+            let maximized = self.window.is_maximized();
+            if self.told_maximized.replace(Some(maximized)) != Some(maximized) {
+                let _ = self.ui.evaluate_script(&format!(
+                    "window.Pluma&&window.Pluma.maximized({maximized})"
+                ));
+            }
+        }
+        if self.minimized.replace(false) {
+            // voltou: a barra e as páginas à vista recuperam o nível normal
+            let _ = self.ui.set_memory_usage_level(MemoryUsageLevel::Normal);
+            self.memory_levels();
         }
         let fullscreen = self.browser.window_fullscreen || self.browser.video_fullscreen;
         if self.window.fullscreen().is_some() != fullscreen {
@@ -816,16 +880,7 @@ impl App {
                         let _ = page.view.zoom(f64::from(percent) / 100.0);
                     }
                 }
-                Effect::Show(_) => {
-                    let shown = self.browser.visible_tabs();
-                    for (other, page) in &self.pages {
-                        let _ = page.view.set_memory_usage_level(if shown.contains(other) {
-                            MemoryUsageLevel::Normal
-                        } else {
-                            MemoryUsageLevel::Low
-                        });
-                    }
-                }
+                Effect::Show(_) => self.memory_levels(),
                 Effect::Back(id) => {
                     if let Some(page) = self.pages.get(&id) {
                         let _ = page.view.go_back();
@@ -897,6 +952,28 @@ impl App {
                 Effect::Layout => self.layout(),
                 Effect::Render => self.redraw = true,
                 Effect::Quit => self.quit = true,
+                Effect::Window(action) => match action {
+                    WindowAction::Minimize => self.window.set_minimized(true),
+                    WindowAction::ToggleMaximize => {
+                        self.window.set_maximized(!self.window.is_maximized());
+                    }
+                    WindowAction::Drag => {
+                        let _ = self.window.drag_window();
+                    }
+                    WindowAction::Resize(edge) => {
+                        let direction = match edge {
+                            "n" => ResizeDirection::North,
+                            "ne" => ResizeDirection::NorthEast,
+                            "nw" => ResizeDirection::NorthWest,
+                            "e" => ResizeDirection::East,
+                            "w" => ResizeDirection::West,
+                            "s" => ResizeDirection::South,
+                            "se" => ResizeDirection::SouthEast,
+                            _ => ResizeDirection::SouthWest,
+                        };
+                        let _ = self.window.drag_resize_window(direction);
+                    }
+                },
             }
         }
     }
@@ -979,6 +1056,8 @@ impl App {
         self.block_notifications
             .set(self.browser.store.config.block_notifications);
         self.popup_guard.set(self.browser.store.config.popup_guard);
+        self.translate_language
+            .replace(self.browser.store.config.translate_lang.clone());
         self.https_only.set(self.browser.store.config.https_only);
         self.apply(effects);
     }

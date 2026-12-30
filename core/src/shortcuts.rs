@@ -14,6 +14,7 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
     const OEM_PLUS: u32 = 0xBB;
     const OEM_MINUS: u32 = 0xBD;
     const F6: u32 = 0x75;
+    const F8: u32 = 0x77;
     const F9: u32 = 0x78;
     const F11: u32 = 0x7A;
     const NTH: [&str; 9] = [
@@ -63,6 +64,8 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
         F3 if shift => Some("find-prev"),
         F3 => Some("find-next"),
         F6 => Some("focus-address"),
+        F8 if shift => Some("translate-undo"),
+        F8 => Some("translate"),
         F9 => Some("reader"),
         F11 => Some("fullscreen"),
         _ => None,
@@ -90,6 +93,8 @@ mod tests {
         assert_eq!(command('F' as u32, true, false, false), Some("find"));
         assert_eq!(command('F' as u32, true, true, false), None);
         assert_eq!(command('F' as u32, false, false, false), None);
+        assert_eq!(command(0x77, false, false, false), Some("translate"));
+        assert_eq!(command(0x77, false, true, false), Some("translate-undo"));
         assert_eq!(command(0x72, false, false, false), Some("find-next"));
         assert_eq!(command(0x72, false, true, false), Some("find-prev"));
         // zoom: + e - (linha de cima e teclado numérico), 0 volta ao normal

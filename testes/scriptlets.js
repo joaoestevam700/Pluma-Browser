@@ -456,10 +456,12 @@ async function open(browser, script, host, extra = {}) {
     const refresh = answer.effects.find(e => e.t === 'refresh-scriptlets');
     assert.ok(refresh, 'também troca o script');
     assert.ok(!refresh.script.includes('__plumaScriptlets'), 'nenhum remendo');
-    assert.ok(!refresh.script.includes('removeAttribute'), 'nenhum remendo');
+    assert.ok(!refresh.script.includes('node.removeAttribute(n)'), 'nenhum remendo (o remove-attr das listas; o código do vídeo flutuante também mexe em atributos e fica)');
+    assert.ok(refresh.script.includes('disablepictureinpicture'), 'o agente do vídeo flutuante continua');
     assert.ok(refresh.script.includes('"popups":false'), 'a guarda de janelas acompanha o bloqueador; só o aviso de notificações fica');
     const back = await ask('cmd', 'adblock');
     assert.ok(back.effects.find(e => e.t === 'refresh-scriptlets').script.length > 1000);
+    assert.ok(back.effects.find(e => e.t === 'refresh-scriptlets').script.includes('node.removeAttribute(n)'), 'com o bloqueador ligado o remendo existe (a verificação acima não é vazia)');
   });
 
   await browser.close();

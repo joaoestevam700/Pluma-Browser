@@ -16,6 +16,16 @@ pub struct Entry {
     pub title: String,
 }
 
+/// Botões da barra que a pessoa pode esconder. Voltar, avançar, recarregar, o endereço e as
+/// configurações ficam sempre (sem eles não dá para usar nem desfazer a escolha).
+pub const TOOLBAR_BUTTONS: [&str; 11] = [
+    "home", "star", "shield", "pick", "reader", "pip", "split", "history", "bookmarks", "extensions", "downloads",
+];
+
+pub fn valid_toolbar_button(name: &str) -> bool {
+    TOOLBAR_BUTTONS.contains(&name)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub search: String,
@@ -46,6 +56,15 @@ pub struct Config {
     pub extra_lists: bool,
     /// Tirar `utm_`, `fbclid` e semelhantes dos endereços.
     pub strip_tracking: bool,
+    /// Esconder as caixas de "Publicidade" e os quadros do tamanho de anúncio que as listas não pegam.
+    pub ad_slots: bool,
+    /// Botões da barra que a pessoa escondeu (nomes de `TOOLBAR_BUTTONS`).
+    pub hidden_buttons: BTreeSet<String>,
+    /// Usar a barra de título do Windows em vez dos botões do Pluma na linha das abas
+    /// (vale na próxima vez que o Pluma abrir).
+    pub native_titlebar: bool,
+    /// Idioma para onde "Traduzir esta página" traduz (código de `translate::LANGUAGES`).
+    pub translate_lang: String,
     /// Abrir sempre a versão segura (https) dos sites e avisar quando ela não existe.
     pub https_only: bool,
     /// Apagar cookies e dados dos sites quando o Pluma abrir de novo.
@@ -65,7 +84,7 @@ impl Default for Config {
             adblock: true,
             allowed: BTreeSet::new(),
             restore: true,
-            sleep_minutes: 15,
+            sleep_minutes: 10,
             ask_download: false,
             auto_lists: true,
             vertical_tabs: false,
@@ -76,6 +95,10 @@ impl Default for Config {
             popup_guard: true,
             extra_lists: false,
             strip_tracking: true,
+            ad_slots: true,
+            hidden_buttons: BTreeSet::new(),
+            native_titlebar: false,
+            translate_lang: crate::translate::DEFAULT_LANGUAGE.to_string(),
             https_only: false,
             clear_on_exit: false,
             auto_update: true,
@@ -107,6 +130,16 @@ impl Config {
                 "bloquear_janelas" => c.popup_guard = value != "0",
                 "listas_extras" => c.extra_lists = value == "1",
                 "limpar_rastreio" => c.strip_tracking = value != "0",
+                "caixas_publicidade" => c.ad_slots = value != "0",
+                "barra_do_windows" => c.native_titlebar = value == "1",
+                "idioma_traducao" if crate::translate::valid_language(value) => c.translate_lang = value.to_string(),
+                "botoes_ocultos" => {
+                    c.hidden_buttons = value
+                        .split(',')
+                        .filter(|s| valid_toolbar_button(s))
+                        .map(str::to_string)
+                        .collect()
+                }
                 "somente_https" => c.https_only = value == "1",
                 "apagar_ao_fechar" => c.clear_on_exit = value == "1",
                 "atualizar_pluma" => c.auto_update = value != "0",
@@ -135,8 +168,9 @@ impl Config {
     pub fn serialize(&self) -> String {
         let allowed: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
         let off: Vec<&str> = self.extensions_off.iter().map(String::as_str).collect();
+        let hidden: Vec<&str> = self.hidden_buttons.iter().map(String::as_str).collect();
         format!(
-            "busca={}\nbloqueador={}\nrestaurar_sessao={}\ndormir_minutos={}\nperguntar_download={}\natualizar_listas={}\nabas_verticais={}\nbloquear_notificacoes={}\neconomia_memoria={}\npermitidos={}\nextensoes={}\nextensoes_desligadas={}\nbloquear_janelas={}\nlistas_extras={}\nlimpar_rastreio={}\nsomente_https={}\napagar_ao_fechar={}\natualizar_pluma={}\nultima_versao={}\nchecagem_atualizacao={}\n",
+            "busca={}\nbloqueador={}\nrestaurar_sessao={}\ndormir_minutos={}\nperguntar_download={}\natualizar_listas={}\nabas_verticais={}\nbloquear_notificacoes={}\neconomia_memoria={}\npermitidos={}\nextensoes={}\nextensoes_desligadas={}\nbloquear_janelas={}\nlistas_extras={}\nlimpar_rastreio={}\ncaixas_publicidade={}\nbotoes_ocultos={}\nidioma_traducao={}\nbarra_do_windows={}\nsomente_https={}\napagar_ao_fechar={}\natualizar_pluma={}\nultima_versao={}\nchecagem_atualizacao={}\n",
             self.search,
             u8::from(self.adblock),
             u8::from(self.restore),
@@ -152,6 +186,10 @@ impl Config {
             u8::from(self.popup_guard),
             u8::from(self.extra_lists),
             u8::from(self.strip_tracking),
+            u8::from(self.ad_slots),
+            hidden.join(","),
+            self.translate_lang,
+            u8::from(self.native_titlebar),
             u8::from(self.https_only),
             u8::from(self.clear_on_exit),
             u8::from(self.auto_update),
@@ -415,6 +453,35 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_toolbar_buttons_are_kept_and_junk_is_dropped() {
+        let mut c = Config::default();
+        assert!(c.hidden_buttons.is_empty(), "por padrão todos aparecem");
+        c.hidden_buttons.insert("pip".into());
+        c.hidden_buttons.insert("reader".into());
+        let again = Config::parse(&c.serialize());
+        assert_eq!(again.hidden_buttons, c.hidden_buttons);
+        // arquivo editado à mão: só nomes de botões que existem e podem ser escondidos
+        let text = "botoes_ocultos=pip,settings,back,../x,,downloads,address\n";
+        let parsed = Config::parse(text);
+        let names: Vec<&str> = parsed.hidden_buttons.iter().map(String::as_str).collect();
+        assert_eq!(names, ["downloads", "pip"]);
+        // idioma da tradução: só os da lista; qualquer outro volta ao padrão
+        assert_eq!(c.translate_lang, "pt");
+        assert!(!c.native_titlebar, "por padrão a barra de título é a do Pluma");
+        let mut c = Config::default();
+        c.native_titlebar = true;
+        assert!(Config::parse(&c.serialize()).native_titlebar);
+        let mut c = Config::default();
+        c.translate_lang = "ja".into();
+        assert_eq!(Config::parse(&c.serialize()).translate_lang, "ja");
+        assert_eq!(Config::parse("idioma_traducao=xx\n").translate_lang, "pt");
+        assert_eq!(Config::parse("idioma_traducao=pt\ntbc\n").translate_lang, "pt");
+        for always in ["back", "forward", "reload", "address", "settings"] {
+            assert!(!valid_toolbar_button(always), "{always} não pode ser escondido");
+        }
+    }
 
     #[test]
     fn saves_and_loads_from_disk() {

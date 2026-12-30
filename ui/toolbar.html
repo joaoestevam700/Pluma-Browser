@@ -60,6 +60,10 @@ h1{flex:1;font:600 22px "Segoe UI Variable Display","Segoe UI",system-ui,sans-se
 .empty{color:var(--muted);padding:24px 0}
 .setting{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:13px 0;border-bottom:1px solid var(--line)}
 .setting small{display:block;color:var(--muted)}
+.setting.stacked{flex-direction:column;align-items:stretch;gap:10px}
+.choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 18px}
+.choice{display:flex;align-items:center;gap:8px;cursor:pointer}
+.gone{display:none !important}
 .setting .btns{display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end}
 .extensions{margin:0 0 6px;padding:2px 0 8px 14px;border-left:3px solid var(--line)}
 .extensions .note{margin:10px 0;color:var(--muted);font-size:13px}
@@ -107,6 +111,25 @@ body.vertical #new::after{content:" Nova aba"}
 body.vertical header{grid-column:2;grid-row:1}
 body.vertical #panel{grid-column:2;grid-row:2}
 #split.on{color:var(--accent)}
+/* Barra de título do Pluma: só existe quando a janela foi criada sem a barra do Windows */
+#winctl,.edge{display:none}
+body.frameless #winctl{display:flex;position:relative;z-index:5;align-self:stretch;margin-right:-8px;margin-left:auto;flex:none}
+body.frameless #strip{padding-right:8px}
+#winctl button{width:46px;height:100%;display:grid;place-items:center;color:var(--ink);border-radius:0}
+#winctl button:hover{background:var(--line)}
+#winctl #win-close:hover{background:#e11d48;color:#fff}
+#winctl svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.2}
+#winctl .restore{display:none}
+body.maxed #winctl .restore{display:block}
+body.maxed #winctl .maximize{display:none}
+body.frameless .edge{display:block;position:fixed;z-index:4;background:transparent}
+body.frameless.maxed .edge{display:none}
+.edge.n{top:0;left:10px;right:10px;height:4px;cursor:ns-resize}
+.edge.nw{top:0;left:0;width:10px;height:10px;cursor:nwse-resize}
+.edge.ne{top:0;right:0;width:10px;height:10px;cursor:nesw-resize}
+body.vertical.frameless #winctl{position:fixed;top:0;right:0;height:32px;margin:0}
+body.vertical.frameless header #bar{padding-right:146px}
+body.vertical.frameless #strip{padding-top:30px}
 #find{height:40px;display:flex;align-items:center;gap:4px;padding:0 8px;background:var(--raised);border-top:1px solid var(--line)}
 #find-text{flex:0 1 320px;min-width:80px;height:28px;padding:0 12px;border-radius:14px;border:1px solid var(--line);background:var(--surface);outline:none;user-select:text}
 #find-text:focus{border-color:var(--accent)}
@@ -123,7 +146,13 @@ body.vertical #panel{grid-column:2;grid-row:2}
   <div id="strip">
     <div id="tabs" role="tablist"></div>
     <button id="new" title="Nova aba (Ctrl+T)" aria-label="Nova aba">+</button>
+    <div id="winctl">
+      <button id="win-min" title="Minimizar" aria-label="Minimizar"><svg viewBox="0 0 12 12"><path d="M1 6h10"/></svg></button>
+      <button id="win-max" title="Maximizar" aria-label="Maximizar"><svg class="maximize" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9"/></svg><svg class="restore" viewBox="0 0 12 12"><rect x="1.5" y="3.5" width="7" height="7"/><path d="M3.5 3.5v-2h7v7h-2"/></svg></button>
+      <button id="win-close" title="Fechar o Pluma" aria-label="Fechar o Pluma"><svg viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9"/></svg></button>
+    </div>
   </div>
+  <div class="edge n" data-edge="n"></div><div class="edge nw" data-edge="nw"></div><div class="edge ne" data-edge="ne"></div>
 <header>
   <div id="bar">
     <button class="icon" id="back" title="Voltar (Alt+←)" aria-label="Voltar"><svg viewBox="0 0 24 24"><path d="M19 12H5M12 5l-7 7 7 7"/></svg></button>
@@ -507,6 +536,29 @@ function setting(title, help, control) {
   return row;
 }
 
+// nome guardado no Pluma → (id do botão na barra, texto na lista de configurações)
+const TOOLBAR_CHOICES = [
+  ['home', 'home', 'Página inicial'], ['star', 'star', 'Favoritar (estrela no endereço)'], ['shield', 'shield', 'Escudo do bloqueador'],
+  ['pick', 'pick', 'Bloquear elemento'], ['reader', 'reader', 'Modo leitura'], ['pip', 'pip', 'Imagem sobre imagem'],
+  ['split', 'split', 'Tela dividida'], ['history', 'history', 'Histórico'], ['bookmarks', 'bookmarks', 'Favoritos'],
+  ['extensions', 'ext-button', 'Extensões'], ['downloads', 'downloads', 'Downloads']
+];
+
+function toolbarChoices(s) {
+  const hidden = new Set(s.hiddenButtons || []);
+  const row = el('div', { class: 'setting stacked', id: 'toolbar-choices' });
+  const text = el('span', {}, 'Botões da barra');
+  text.append(el('small', {}, 'Marque os que você quer ver ao lado do endereço. Os atalhos do teclado continuam valendo com o botão escondido. Voltar, avançar, recarregar, o endereço e as configurações ficam sempre.'));
+  const grid = el('div', { class: 'choices' });
+  for (const [name, , label] of TOOLBAR_CHOICES) {
+    const item = el('label', { class: 'choice' });
+    item.append(checkbox('tb-' + name, !hidden.has(name), v => send('toolbar-button', name, v ? '1' : '0')), el('span', {}, label));
+    grid.append(item);
+  }
+  row.append(text, grid);
+  return row;
+}
+
 function checkbox(id, checked, onchange) {
   const box = el('input', { type: 'checkbox', id });
   box.checked = checked;
@@ -677,14 +729,14 @@ function settingsPage(page, s) {
   const close = el('button', { class: 'btn' }, 'Fechar');
   close.onclick = () => send('panel', 'none');
   head.append(el('h1', {}, 'Configurações'), close);
-  const minutes = [['0', 'Nunca'], ['5', '5 minutos'], ['15', '15 minutos'], ['30', '30 minutos'], ['60', '1 hora']];
+  const minutes = [['0', 'Nunca'], ['5', '5 minutos'], ['10', '10 minutos'], ['15', '15 minutos'], ['30', '30 minutos'], ['60', '1 hora']];
   if (!minutes.some(m => m[0] === String(s.sleep))) minutes.push([String(s.sleep), s.sleep + ' minutos']);
   const shortcuts = el('dl');
   for (const [keys, what] of [
     ['Ctrl+T', 'Nova aba'], ['Ctrl+Shift+N', 'Aba anônima'], ['Ctrl+W', 'Fechar aba'],
     ['Ctrl+Shift+T', 'Reabrir aba fechada'], ['Ctrl+Tab', 'Próxima aba'], ['Ctrl+L', 'Ir para o endereço'],
     ['Ctrl+D', 'Favoritar'], ['Ctrl+H', 'Histórico'], ['Ctrl+J', 'Downloads'], ['Ctrl+F', 'Procurar na página'],
-    ['F3 / Shift+F3', 'Próximo / anterior resultado'], ['Ctrl+Shift+S', 'Tela dividida'], ['Ctrl + / −', 'Zoom do site'], ['Ctrl+0', 'Zoom normal'], ['F11', 'Tela cheia']
+    ['F3 / Shift+F3', 'Próximo / anterior resultado'], ['F8 / Shift+F8', 'Traduzir a página / voltar ao original'], ['F9', 'Modo leitura'], ['Ctrl+Shift+S', 'Tela dividida'], ['Ctrl + / −', 'Zoom do site'], ['Ctrl+0', 'Zoom normal'], ['F11', 'Tela cheia']
   ]) shortcuts.append(el('dt', {}, keys), el('dd', {}, what));
   page.append(
     head,
@@ -700,6 +752,8 @@ function settingsPage(page, s) {
     setting('Navegador padrão', defaultHelp(s), defaultButton(s)),
     setting('Bloquear notificações de sites', 'Recusa sozinho os pedidos "permitir notificações": a origem de muitos anúncios falsos e golpes',
       checkbox('block-notifications', s.blockNotifications, v => send('notifications', v ? '1' : '0'))),
+    setting('Esconder caixas de publicidade', 'Acha o espaço de anúncio pelo rótulo "Publicidade" ou pelo tamanho de banner (300x250, 728x90…), mesmo quando o site troca o nome dele a cada visita. Se esconder algo que você queria, desligue aqui ou o bloqueador só nesse site (escudo na barra)',
+      checkbox('ad-slots', s.adSlots !== false, v => send('ad-slots', v ? '1' : '0'))),
     setting('Bloquear janelas que abrem sozinhas', 'Só deixa uma janela abrir se você clicou de verdade num botão ou link. Barra o "clique em qualquer lugar" e os pop-ups escondidos. Se um site legítimo não abrir uma janela, desligue o bloqueador só nele (escudo na barra)',
       checkbox('popup-guard', s.popupGuard, v => send('popup-guard', v ? '1' : '0'))),
     setting('Listas extras contra incômodos', 'Avisos de cookies, pedidos de notificação, janelas de "assine" e mais rastreadores. Baixa listas a mais e pode deixar a abertura das páginas um pouco mais lenta',
@@ -719,8 +773,13 @@ function settingsPage(page, s) {
       'Carrega extensões que agem dentro das páginas (tema escuro, utilitários de site, scripts). Os ícones próprios delas não aparecem na barra do Pluma: use o botão Extensões da barra para ver a lista, as opções e a janelinha de cada uma. Vale na próxima vez que o Pluma abrir. Instale só extensões em que você confia: elas podem ler o que você faz nos sites',
       checkbox('extensions', s.extensions, v => send('extensions', v ? '1' : '0'))),
     ...(s.extensions ? [extensionsPanel(s)] : []),
+    toolbarChoices(s),
+    setting('Usar a barra de título do Windows', 'Por padrão o Pluma põe minimizar, maximizar e fechar na linha das abas. Ligue isto para voltar à barra comum do Windows (vale na próxima vez que o Pluma abrir). Se a janela se comportar mal, também dá para abrir o Pluma com --barra-do-windows',
+      checkbox('native-titlebar', s.nativeTitlebar === true, v => send('native-titlebar', v ? '1' : '0'))),
     setting('Abas na vertical', 'Coluna de abas à esquerda, em vez de em cima',
       checkbox('vertical', s.vertical, v => send('vertical', v ? '1' : '0'))),
+    setting('Idioma da tradução', 'Para onde "Traduzir esta página" traduz (botão direito na página, ou F8; Shift+F8 volta ao original). Quem traduz é o Google: ele fica sabendo o endereço da página e busca o conteúdo no site, inclusive em abas anônimas. Só vale para páginas https://',
+      select('translate-lang', s.languages || [], s.translateLang, v => send('translate-lang', v))),
     setting('Buscador', 'Usado quando você digita algo que não é um endereço',
       select('engine', s.engines, s.search, v => send('search', v))),
     setting('Restaurar abas', 'Reabrir as abas da última vez',
@@ -741,7 +800,7 @@ function drawPanel(s) {
   $('panel').hidden = !s.panel;
   // Downloads muda o tempo todo: a página é montada uma vez e depois só atualizada no lugar.
   const key = s.panel === 'downloads' ? 'downloads'
-    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep, s.askDownload, s.notice, s.autoLists, s.listsBusy, s.listsNote, s.rules, s.vertical, s.blockNotifications, s.popupGuard, s.extraLists, s.stripTracking, s.httpsOnly, s.clearOnExit, s.autoUpdate, s.lowMemory, s.defaultState, s.defaultBusy, s.defaultNote, s.myFilters, s.extensions, s.extStarted, s.extBusy, s.extNote, s.extList, s.update]) : '';
+    : s.panel ? JSON.stringify([s.panel, s.items, s.adblock, s.search, s.restore, s.sleep, s.askDownload, s.notice, s.autoLists, s.listsBusy, s.listsNote, s.rules, s.vertical, s.blockNotifications, s.popupGuard, s.adSlots, s.hiddenButtons, s.nativeTitlebar, s.translateLang, s.extraLists, s.stripTracking, s.httpsOnly, s.clearOnExit, s.autoUpdate, s.lowMemory, s.defaultState, s.defaultBusy, s.defaultNote, s.myFilters, s.extensions, s.extStarted, s.extBusy, s.extNote, s.extList, s.update]) : '';
   if (key !== drawnPanel) {
     drawnPanel = key;
     downloadsView = null;
@@ -756,7 +815,32 @@ function drawPanel(s) {
   if (s.panel === 'downloads') updateDownloads(s.downloads);
 }
 
+// ----- barra de título do Pluma (só quando o app criou a janela sem a barra do Windows) -----
+function setFrameless(on) {
+  document.body.classList.toggle('frameless', !!on);
+}
+setFrameless(window.__frameless);
+// Como nos outros programas: apertar na faixa vazia arrasta a janela; dois cliques seguidos maximizam ou restauram.
+$('strip').addEventListener('mousedown', event => {
+  if (event.button !== 0 || event.target !== $('strip') || !document.body.classList.contains('frameless')) return;
+  send(event.detail >= 2 ? 'win-maximize' : 'win-drag');
+});
+$('win-min').onclick = () => send('win-minimize');
+$('win-max').onclick = () => send('win-maximize');
+$('win-close').onclick = () => send('win-close');
+for (const edge of document.querySelectorAll('.edge')) {
+  edge.addEventListener('pointerdown', event => {
+    if (event.button === 0) { event.preventDefault(); send('win-resize', edge.dataset.edge); }
+  });
+}
+
 window.Pluma = {
+  frameless: setFrameless,
+  maximized(on) {
+    document.body.classList.toggle('maxed', !!on);
+    $('win-max').title = on ? 'Restaurar' : 'Maximizar';
+    $('win-max').setAttribute('aria-label', on ? 'Restaurar' : 'Maximizar');
+  },
   render(s) {
     const switched = !state || state.active !== s.active || state.url !== s.url;
     state = s;
@@ -777,6 +861,8 @@ window.Pluma = {
       : 'Bloqueador desligado neste site. Clique para ligar.';
     $('count').textContent = !on ? 'off' : s.blocked > 999 ? '999+' : s.blocked || '';
     for (const name of ['history', 'bookmarks', 'downloads', 'settings']) $(name).classList.toggle('on', s.panel === name);
+    const hiddenButtons = new Set(s.hiddenButtons || []);
+    for (const [name, id] of TOOLBAR_CHOICES) $(id).classList.toggle('gone', hiddenButtons.has(name));
     $('ext-button').classList.toggle('on', s.panel === 'extensions');
     $('ext-button').title = s.extensions ? 'Extensões' : 'Extensões (desligadas)';
     $('dlcount').textContent = s.dlActive || '';
@@ -849,7 +935,13 @@ document.addEventListener('keydown', event => {
   else if (state.context.kind) send('context-close');
   else if (state.find.open && event.target !== $('address')) send('find-close');
 });
-document.addEventListener('contextmenu', event => event.preventDefault());
+// Botão direito: só caixas de texto (endereço, busca, campos) ganham o menu do sistema (copiar, colar...).
+// O resto da barra não tem menu; as abas e os grupos mostram o deles na própria faixa.
+document.addEventListener('contextmenu', event => {
+  const target = event.target instanceof Element ? event.target : null;
+  const field = target && target.closest('textarea, input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=range])');
+  if (!field) event.preventDefault();
+});
 
 send('ready');
 </script>

@@ -53,6 +53,8 @@ jobs:
                          'core/src/guard.js', 'core/src/procedural.js', 'core/src/privacy.rs',
                          'core/src/pip.js', 'core/src/pip.rs', 'core/src/update.rs',
                          'core/src/browser/floating.rs', 'core/src/browser/updating.rs',
+                         'core/src/slots.js', 'core/src/translate.rs', 'core/src/browser/translating.rs',
+                         'core/src/reader.js', 'core/src/reader.rs', 'core/src/browser/reading.rs',
                          'app/src/selfupdate.rs', 'VERSION', 'CHANGELOG.md') {
             if (-not (Test-Path -LiteralPath (Join-Path $raiz $f))) { $faltando += $f }
           }

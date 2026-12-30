@@ -1,0 +1,5 @@
+# Pastas geradas pela compilação. Os arquivos Cargo.lock NÃO são ignorados de propósito:
+# eles fixam as versões das bibliotecas para a compilação sempre dar o mesmo resultado.
+target/
+dist/
+node_modules/

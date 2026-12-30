@@ -196,6 +196,7 @@ pub fn needs_fallback(why: &str) -> bool {
 pub fn failure_note(why: &str) -> &'static str {
     match why {
         "missing" => "Esse vídeo saiu da página. Aperte o botão de novo.",
+        "protected" => "Esse vídeo é protegido (DRM) e o site travou o modo flutuante: o Pluma não tem como contornar.",
         "unsupported" | "NotSupportedError" | "InvalidStateError" | "SecurityError" => {
             "Esse vídeo não aceita ficar flutuando (o site ou o formato não permite)."
         }
@@ -313,9 +314,15 @@ mod tests {
         for why in ["NotAllowedError", "timeout", "hidden"] {
             assert!(needs_fallback(why), "{why}");
         }
-        for why in ["missing", "unsupported", "InvalidStateError", ""] {
+        for why in ["missing", "unsupported", "InvalidStateError", "protected", ""] {
             assert!(!needs_fallback(why), "{why}");
             assert!(!failure_note(why).is_empty());
         }
+    }
+
+    #[test]
+    fn a_protected_video_gets_an_honest_note() {
+        assert!(failure_note("protected").contains("DRM"));
+        assert_ne!(failure_note("protected"), failure_note("unsupported"));
     }
 }

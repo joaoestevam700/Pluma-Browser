@@ -1,5 +1,27 @@
 # Histórico de mudanças do Pluma
 
+## 0.3.0 — 29/12/2026
+
+**Novo**
+- **Botão direito completo**: em qualquer página, **"Traduzir para Português"** (ou o idioma que você escolher em Configurações, ou outro na hora pelo submenu) traduz a página inteira; **"Mostrar o original"** volta. Também: **Pesquisar "texto"** quando há texto selecionado, **Modo leitura**, e **Imagem sobre imagem** em cima de um vídeo. Atalhos: **F8** traduz e **Shift+F8** volta ao original. A tradução é feita pelo Google (ele fica sabendo o endereço da página), só para páginas `https://`.
+- **Você escolhe os ícones da barra**: em Configurações, "Botões da barra", marque ou desmarque página inicial, estrela, escudo, bloquear elemento, modo leitura, imagem sobre imagem, tela dividida, histórico, favoritos, extensões e downloads. Os atalhos continuam funcionando.
+- **Botões de minimizar, maximizar e fechar na linha das abas**, como nos outros navegadores. Arraste a faixa vazia para mover a janela e dê dois cliques nela para maximizar. Se preferir a barra comum do Windows, ligue "Usar a barra de título do Windows" em Configurações (ou abra o Pluma com `--barra-do-windows`).
+- **Página inicial nova**: logo com a pena, nome "pluma.", busca com lupa e favoritos em quadradinhos com a inicial do site.
+- O botão direito nas caixas de texto da barra (endereço, busca) agora tem copiar, colar e recortar.
+
+**Bloqueador**
+- **Esconde as caixas de "Publicidade"**: acha o espaço do anúncio pelo rótulo ("Publicidade", "Anúncio", "Sponsored"…) ou pelo tamanho de banner (300x250, 728x90, 160x600…) vindo de outro site, mesmo quando o site troca o nome da caixa a cada visita. Pode ser desligado em Configurações.
+- **"Bloquear elemento" mais esperto**: ignora nomes sorteados (como `#yfzuum`) que mudam a cada visita e, num quadro de anúncio de outro site, cria a regra pelo endereço de quem o entrega, que não muda.
+- Vídeos, formulários, menus e quadros de YouTube, Vimeo, captcha e do próprio site nunca são escondidos por essa busca.
+
+**Imagem sobre imagem**
+- Funciona também em sites que marcam o vídeo como "não pode flutuar" (como o Crunchyroll): o Pluma tira a marca na hora do clique. Se o site travou a marca, flutua uma cópia ao vivo do vídeo. Vídeos com proteção (DRM) travados pelo site não dá para forçar, e o Pluma avisa o motivo.
+
+**Memória**
+- Com a janela minimizada, todas as páginas passam para o nível de memória baixo.
+- Abas paradas passam a dormir em 10 minutos (antes 15; você pode mudar em Configurações).
+- Três recursos que gastam memória e rede sem você pedir ficam desligados (carregamento antecipado de páginas, procura por aparelhos de Cast e dicas de otimização).
+
 ## 0.2.0 — 26/12/2026
 
 **Novo**

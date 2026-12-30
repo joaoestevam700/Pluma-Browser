@@ -61,7 +61,9 @@
       if (rect.width < 120 || rect.height < 68 || style.display === 'none' || style.visibility === 'hidden') return null;
       var playing = !video.paused && !video.ended && video.readyState > 2;
       if (!playing && !(video.currentSrc || video.src || video.readyState > 0)) return null;
-      if (video.disablePictureInPicture === true || document.pictureInPictureEnabled === false) return 'off';
+      // o aviso `disablePictureInPicture` do próprio vídeo o Pluma tira na hora de flutuar (a pessoa pediu);
+      // só o quadro inteiro proibido (política de permissões do site) não tem como contornar
+      if (document.pictureInPictureEnabled === false) return 'off';
       return {
         p: path, i: index,
         w: Math.round(video.videoWidth || rect.width), h: Math.round(video.videoHeight || rect.height),
@@ -155,6 +157,50 @@
         float(current.video, current.token);
       }
     }
+    // Sites que não querem o vídeo flutuando marcam o <video> com `disablePictureInPicture`. A pessoa
+    // pediu, então a marca sai. Devolve false se o site a travou de um jeito que não sai.
+    function unlock(video) {
+      try {
+        if (video.disablePictureInPicture) video.disablePictureInPicture = false;
+        video.removeAttribute('disablepictureinpicture');
+      } catch (e) { /* ignora */ }
+      return !video.disablePictureInPicture;
+    }
+    // Plano C, só para vídeo sem proteção (DRM): flutua uma cópia viva do vídeo (captureStream).
+    // O som continua saindo do vídeo da página; tocar/pausar na janelinha vale para os dois.
+    function viaCopy(video, done) {
+      if (video.mediaKeys || typeof video.captureStream !== 'function') return done(false, 'protected');
+      var stream;
+      try { stream = video.captureStream(); } catch (e) { return done(false, 'protected'); }
+      if (!stream || !stream.getVideoTracks || !stream.getVideoTracks().length) return done(false, 'protected');
+      var copy = document.createElement('video');
+      copy.muted = true;
+      copy.autoplay = true;
+      copy.playsInline = true;
+      copy.srcObject = stream;
+      copy.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:.01;pointer-events:none;';
+      (document.body || document.documentElement).appendChild(copy);
+      var finished = false;
+      function finish(ok, why) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (!ok) { try { copy.srcObject = null; copy.remove(); } catch (e) { /* ignora */ } }
+        done(ok, why);
+      }
+      var timer = setTimeout(function () { finish(false, 'error'); }, 3000);
+      function enter() {
+        copy.requestPictureInPicture().then(function () {
+          copy.addEventListener('pause', function () { if (!copy.ended && !video.paused) { try { video.pause(); } catch (e) { /* ignora */ } } });
+          copy.addEventListener('play', function () { if (video.paused) { try { video.play(); } catch (e) { /* ignora */ } } });
+          copy.addEventListener('leavepictureinpicture', function () { try { copy.srcObject = null; copy.remove(); } catch (e) { /* ignora */ } });
+          finish(true, 'enter');
+        }, function (e) { finish(false, e && e.name || 'error'); });
+      }
+      if (copy.readyState >= 1) enter();
+      else copy.addEventListener('loadedmetadata', enter, { once: true });
+      try { var p = copy.play(); if (p && p.catch) p.catch(function () { /* o autoplay pode recusar: o PiP não precisa tocar */ }); } catch (e) { /* ignora */ }
+    }
     function float(video, token) {
       function done(ok, why) { deliver(token, ok, why); }
       try {
@@ -162,8 +208,13 @@
           document.exitPictureInPicture().then(function () { done(true, 'exit'); }, function (e) { done(false, e && e.name || 'error'); });
           return;
         }
-        if (typeof video.requestPictureInPicture !== 'function' || video.disablePictureInPicture) return done(false, 'unsupported');
-        video.requestPictureInPicture().then(function () { done(true, 'enter'); }, function (e) { done(false, e && e.name || 'error'); });
+        if (typeof video.requestPictureInPicture !== 'function') return done(false, 'unsupported');
+        if (!unlock(video)) return viaCopy(video, done);
+        video.requestPictureInPicture().then(function () { done(true, 'enter'); }, function (e) {
+          // o site pôs a marca de volta na hora (ou o motor recusou por causa dela): tenta a cópia
+          if (e && e.name === 'InvalidStateError' && video.disablePictureInPicture) return viaCopy(video, done);
+          done(false, e && e.name || 'error');
+        });
       } catch (e) { done(false, 'error'); }
     }
     function armHere(token, index) {

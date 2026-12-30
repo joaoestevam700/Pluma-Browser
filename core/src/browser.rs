@@ -22,6 +22,7 @@ use crate::zoom;
 
 pub mod floating;
 pub mod reading;
+pub mod translating;
 pub mod groups;
 pub mod updating;
 pub mod view;
@@ -115,6 +116,19 @@ impl Panel {
     }
 }
 
+/// Pedidos à janela quando o Pluma desenha a própria barra de título.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowAction {
+    Minimize,
+    ToggleMaximize,
+    /// Começar a arrastar a janela (o botão do mouse está apertado na faixa das abas).
+    Drag,
+    /// Começar a redimensionar por uma borda ou canto: `n`, `ne`, `nw`, `e`, `w`, `s`, `se`, `sw`.
+    Resize(&'static str),
+}
+
+const RESIZE_EDGES: [&str; 8] = ["n", "ne", "nw", "e", "w", "s", "se", "sw"];
+
 #[derive(Debug, PartialEq)]
 pub enum Effect {
     Create { id: Id, private: bool },
@@ -158,6 +172,8 @@ pub enum Effect {
     MakeDefault,
     /// Copiar o Pluma para a pasta de programas, criar os atalhos e fechar esta janela.
     InstallSelf,
+    /// Minimizar, maximizar, arrastar ou redimensionar a janela (barra de título do Pluma).
+    Window(WindowAction),
     /// Abrir a janela para escolher o `manifest.json` (ou um `.crx`/`.zip`) de uma extensão.
     ExtensionPickFile,
     /// Abrir um pacote `.crx` ou `.zip` e instalar a extensão que está dentro dele.
@@ -289,6 +305,7 @@ impl Browser {
         shield.popups = store.config.popup_guard;
         shield.notifications = store.config.block_notifications;
         shield.strip_tracking = store.config.strip_tracking;
+        shield.slots = store.config.ad_slots;
         shield.engine.add_list(&store.my_filters_text(), false);
         let ext_list = store.dir().map(extensions::scan).unwrap_or_default();
         let ext_started = store.config.extensions;
@@ -972,6 +989,7 @@ impl Browser {
         shield.popups = self.store.config.popup_guard;
         shield.notifications = self.store.config.block_notifications;
         shield.strip_tracking = self.store.config.strip_tracking;
+        shield.slots = self.store.config.ad_slots;
     }
 
     fn reload_active(&self) -> Vec<Effect> {
@@ -1236,6 +1254,34 @@ impl Browser {
                 self.lists_note = "Baixando as listas extras…".to_string();
                 vec![Effect::ReloadEngine, Effect::UpdateLists, Effect::Render]
             }
+            "translate" => self.translate_page(arg),
+            "translate-undo" => self.translate_undo(),
+            "translate-lang" if crate::translate::valid_language(arg) => {
+                self.store.config.translate_lang = arg.to_string();
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "search-selection" => self.search_selection(arg, now),
+            "toolbar-button" => {
+                // `nome<TAB>1` mostra o botão, `nome<TAB>0` esconde (os atalhos de teclado continuam)
+                let (button, show) = arg.split_once('\t').unwrap_or((arg, "1"));
+                if !crate::store::valid_toolbar_button(button) {
+                    return Vec::new();
+                }
+                if show == "0" {
+                    self.store.config.hidden_buttons.insert(button.to_string());
+                } else {
+                    self.store.config.hidden_buttons.remove(button);
+                }
+                self.save_config();
+                vec![Effect::Render]
+            }
+            "ad-slots" => {
+                self.store.config.ad_slots = arg != "0";
+                self.save_config();
+                // a caixa já escondida só volta a aparecer ao recarregar
+                self.reload_active()
+            }
             "popup-guard" => {
                 self.store.config.popup_guard = arg != "0";
                 self.save_config();
@@ -1255,6 +1301,19 @@ impl Browser {
                 vec![Effect::MakeDefault, Effect::Render]
             }
             "install-self" => vec![Effect::InstallSelf],
+            "win-minimize" => vec![Effect::Window(WindowAction::Minimize)],
+            "win-maximize" => vec![Effect::Window(WindowAction::ToggleMaximize)],
+            "win-drag" => vec![Effect::Window(WindowAction::Drag)],
+            "win-close" => vec![Effect::Quit],
+            "win-resize" => match RESIZE_EDGES.iter().find(|e| **e == arg) {
+                Some(edge) => vec![Effect::Window(WindowAction::Resize(edge))],
+                None => Vec::new(),
+            },
+            "native-titlebar" => {
+                self.store.config.native_titlebar = arg == "1";
+                self.save_config();
+                vec![Effect::Render]
+            }
             "pick" => self.start_pick(),
             "pip" => self.pip_toggle(),
             "reader" => self.reader_toggle(),
@@ -1808,7 +1867,7 @@ impl Browser {
             "{{\"tabs\":[{}],\"active\":{},\"url\":{},\"canBack\":{},\"canForward\":{},\
              \"loading\":{},\"private\":{},\"blocked\":{},\"shieldOn\":{},\"adblock\":{},\
              \"bookmarked\":{},\"panel\":{},\"items\":[{}],\"search\":{},\"engines\":[{}],\
-             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{},\"askDownload\":{},\"find\":{{\"open\":{},\"text\":{},\"case\":{},\"index\":{},\"count\":{}}},\"zoom\":{},\"notice\":{},\"autoLists\":{},\"listsBusy\":{},\"listsNote\":{},\"groups\":[{}],\"context\":{},\"vertical\":{},\"split\":[{}],\"blockNotifications\":{},\"popupGuard\":{},\"stripTracking\":{},\"httpsOnly\":{},\"clearOnExit\":{},\"extraLists\":{},\"autoUpdate\":{},\"lowMemory\":{},\"defaultState\":{},\"defaultBusy\":{},\"defaultNote\":{},\"myFilters\":{},\"picking\":{},\"extensions\":{},\"extStarted\":{},\"extBusy\":{},\"extNote\":{},\"extList\":[{}],\"pip\":{},\"update\":{}}}",
+             \"restore\":{},\"sleep\":{},\"rules\":{},\"downloads\":[{}],\"dlActive\":{},\"askDownload\":{},\"find\":{{\"open\":{},\"text\":{},\"case\":{},\"index\":{},\"count\":{}}},\"zoom\":{},\"notice\":{},\"autoLists\":{},\"listsBusy\":{},\"listsNote\":{},\"groups\":[{}],\"context\":{},\"vertical\":{},\"split\":[{}],\"blockNotifications\":{},\"popupGuard\":{},\"stripTracking\":{},\"httpsOnly\":{},\"clearOnExit\":{},\"extraLists\":{},\"autoUpdate\":{},\"lowMemory\":{},\"defaultState\":{},\"defaultBusy\":{},\"defaultNote\":{},\"myFilters\":{},\"picking\":{},\"extensions\":{},\"extStarted\":{},\"extBusy\":{},\"extNote\":{},\"extList\":[{}],\"pip\":{},\"update\":{}{}}}",
             tabs.join(","),
             self.active,
             json(url),
@@ -1864,6 +1923,29 @@ impl Browser {
             ext_list.join(","),
             self.pip.json(),
             self.update.json(),
+            self.state_tail(),
+        )
+    }
+
+    /// Campos do fim do estado (guardados à parte para a lista acima não crescer sem fim).
+    fn state_tail(&self) -> String {
+        let config = &self.store.config;
+        let hidden: Vec<String> = config.hidden_buttons.iter().map(|b| format!("\"{b}\"")).collect();
+        let languages: Vec<String> = crate::translate::LANGUAGES
+            .iter()
+            .map(|(code, name)| format!("[{},{}]", json(code), json(name)))
+            .collect();
+        let translated = self
+            .tab(self.active)
+            .is_some_and(|t| crate::translate::is_translated(&t.url));
+        format!(
+            ",\"adSlots\":{},\"hiddenButtons\":[{}],\"translateLang\":{},\"languages\":[{}],\"translated\":{},\"nativeTitlebar\":{}",
+            config.ad_slots,
+            hidden.join(","),
+            json(&config.translate_lang),
+            languages.join(","),
+            translated,
+            config.native_titlebar
         )
     }
 
@@ -1878,7 +1960,12 @@ impl Browser {
                 .take(12)
                 .map(|e| {
                     let label = if e.title.is_empty() { &e.url } else { &e.title };
-                    format!("<a href=\"{}\">{}</a>", html(&e.url), html(label))
+                    format!(
+                        "<a href=\"{}\"><i>{}</i><span>{}</span></a>",
+                        html(&e.url),
+                        html(&initial_of(e)),
+                        html(label)
+                    )
                 })
                 .collect()
         };
@@ -1931,6 +2018,17 @@ impl Browser {
             self.store.save_downloads(&saved);
         }
     }
+}
+
+/// A letra que vai no quadradinho do favorito na página inicial: a primeira letra ou número do
+/// título (ou do nome do site, quando não há título), em maiúscula.
+fn initial_of(e: &Entry) -> String {
+    let host = url::host(&e.url);
+    let site = host.strip_prefix("www.").unwrap_or(&host);
+    [e.title.as_str(), site]
+        .iter()
+        .find_map(|text| text.chars().find(|c| c.is_alphanumeric()))
+        .map_or_else(|| "·".to_string(), |c| c.to_uppercase().collect())
 }
 
 fn entry_json(e: &Entry) -> String {
@@ -2050,8 +2148,8 @@ mod tests {
         let mut b = started();
         b.command("go\ta.com", 0);
         b.command("new", 100);
-        assert!(b.sleep_candidates(100 + 14 * 60).is_empty());
-        assert_eq!(b.sleep_candidates(100 + 15 * 60), vec![1]);
+        assert!(b.sleep_candidates(100 + 9 * 60).is_empty());
+        assert_eq!(b.sleep_candidates(100 + 10 * 60), vec![1]);
         assert!(b.put_to_sleep(1).contains(&Effect::Destroy(1)));
         assert!(b.put_to_sleep(2).is_empty(), "a aba ativa não dorme");
         let fx = b.command("select\t1", 2000);
@@ -3042,6 +3140,126 @@ mod tests {
         assert!(again.extensions);
         assert!(!crate::store::Config::parse("busca=google\n").extensions, "arquivo antigo: desligado");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_tab_page_shows_bookmarks_with_an_initial_and_keeps_hostile_text_as_text() {
+        let mut b = browser();
+        b.store.toggle_bookmark("https://www.exemplo.com/", "");
+        b.store.toggle_bookmark("https://jornal.com.br/", "ágora <b>x</b>");
+        b.store.toggle_bookmark("https://3d.example.org/", "123 coisas");
+        let page = b.new_tab_page(false);
+        assert!(page.contains("<i>E</i><span>https://www.exemplo.com/</span>"), "{page}");
+        assert!(page.contains("<i>Á</i><span>ágora &lt;b&gt;x&lt;/b&gt;</span>"), "{page}");
+        assert!(page.contains("<i>1</i>"), "{page}");
+        assert!(!page.contains("<b>x</b>"));
+        assert!(b.new_tab_page(true).contains("class=\"private\""));
+        assert!(!b.new_tab_page(true).contains("exemplo.com"));
+    }
+
+    #[test]
+    fn own_title_bar_commands_reach_the_window() {
+        let mut b = started();
+        assert_eq!(b.command("win-minimize", 1), vec![Effect::Window(WindowAction::Minimize)]);
+        assert_eq!(b.command("win-maximize", 1), vec![Effect::Window(WindowAction::ToggleMaximize)]);
+        assert_eq!(b.command("win-drag", 1), vec![Effect::Window(WindowAction::Drag)]);
+        assert_eq!(b.command("win-close", 1), vec![Effect::Quit]);
+        for edge in ["n", "ne", "nw", "e", "w", "s", "se", "sw"] {
+            let fx = b.command(&format!("win-resize\t{edge}"), 1);
+            assert!(matches!(fx.as_slice(), [Effect::Window(WindowAction::Resize(e))] if *e == edge), "{edge}");
+        }
+        // direção inventada pela página/barra: nada acontece
+        for bad in ["win-resize\tx", "win-resize\t", "win-resize\tN", "win-resize"] {
+            assert!(b.command(bad, 1).is_empty(), "{bad}");
+        }
+        // a escolha da barra do Windows fica guardada e vale na próxima abertura
+        assert!(b.state_json().contains("\"nativeTitlebar\":false"));
+        b.command("native-titlebar\t1", 2);
+        assert!(b.state_json().contains("\"nativeTitlebar\":true"));
+        b.command("native-titlebar\t0", 3);
+        assert!(b.state_json().contains("\"nativeTitlebar\":false"));
+    }
+
+    #[test]
+    fn translate_goes_to_the_translator_and_back_to_the_original() {
+        let mut b = started();
+        let id = b.active;
+        b.navigating(id, "https://www.exemplo.com.br/noticia?a=1");
+        b.loaded(id);
+        let fx = b.command("translate", 1);
+        let want = "https://www-exemplo-com-br.translate.goog/noticia?a=1&_x_tr_sl=auto&_x_tr_tl=pt&_x_tr_hl=pt&_x_tr_pto=wapp";
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { id: i, url } if *i == id && url == want)), "{fx:?}");
+        assert!(b.state_json().contains("\"translated\":true"));
+        // outro idioma, a partir da página já traduzida: parte do original, não empilha traduções
+        let fx = b.command("translate\tja", 2);
+        assert!(
+            fx.iter().any(|e| matches!(e, Effect::Load { url, .. }
+                if url.starts_with("https://www-exemplo-com-br.translate.goog/noticia?a=1&_x_tr_sl=auto&_x_tr_tl=ja"))),
+            "{fx:?}"
+        );
+        // desfazer volta ao endereço original
+        let fx = b.command("translate-undo", 3);
+        assert!(
+            fx.iter().any(|e| matches!(e, Effect::Load { url, .. } if url == "https://www.exemplo.com.br/noticia?a=1")),
+            "{fx:?}"
+        );
+        assert!(b.state_json().contains("\"translated\":false"));
+        // sem tradução para desfazer: nada acontece
+        assert!(b.command("translate-undo", 4).is_empty());
+    }
+
+    #[test]
+    fn translate_uses_the_language_from_the_settings_and_explains_when_it_cannot() {
+        let mut b = started();
+        let id = b.active;
+        assert!(b.state_json().contains("\"translateLang\":\"pt\""));
+        b.command("translate-lang\tes", 1);
+        b.command("translate-lang\tinvalido", 1);
+        assert!(b.state_json().contains("\"translateLang\":\"es\""));
+        assert!(b.state_json().contains("[\"zh-CN\",\"Chinês (simplificado)\"]"));
+        b.navigating(id, "https://exemplo.com/");
+        b.loaded(id);
+        let fx = b.command("translate", 2);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Load { url, .. } if url.contains("_x_tr_tl=es"))), "{fx:?}");
+        // páginas que o tradutor não alcança: aviso na faixa e a aba não muda
+        let mut c = started();
+        let id = c.active;
+        c.navigating(id, "http://exemplo.com/");
+        c.loaded(id);
+        let fx = c.command("translate", 3);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Load { .. })), "{fx:?}");
+        assert!(c.state_json().contains("só dá para traduzir") || c.state_json().contains("Só dá para traduzir"));
+        assert_eq!(c.tab(id).unwrap().url, "http://exemplo.com/");
+    }
+
+    #[test]
+    fn searching_the_selected_text_opens_a_new_tab_with_the_chosen_engine() {
+        let mut b = started();
+        let tabs = b.tabs.len();
+        let fx = b.command("search-selection\tcasa   de\npapel", 1);
+        assert_eq!(b.tabs.len(), tabs + 1);
+        assert!(
+            fx.iter().any(|e| matches!(e, Effect::Load { url, .. } if url.contains("?q=casa%20de%20papel") || url.contains("?q=casa+de+papel"))),
+            "{fx:?}"
+        );
+        assert!(b.command("search-selection\t  \t", 2).is_empty());
+        assert_eq!(b.tabs.len(), tabs + 1);
+    }
+
+    #[test]
+    fn toolbar_buttons_can_be_hidden_and_shown_again() {
+        let mut b = browser();
+        assert!(b.state_json().contains("\"hiddenButtons\":[]"));
+        assert_eq!(b.command("toolbar-button\tpip\t0", 1), vec![Effect::Render]);
+        b.command("toolbar-button\tdownloads\t0", 2);
+        assert!(b.state_json().contains("\"hiddenButtons\":[\"downloads\",\"pip\"]"));
+        // o que não pode sumir e o que nem existe: ignorado
+        for line in ["toolbar-button\tsettings\t0", "toolbar-button\taddress\t0", "toolbar-button\t../x\t0", "toolbar-button\t\t0"] {
+            assert!(b.command(line, 3).is_empty(), "{line}");
+        }
+        assert!(!b.state_json().contains("settings"));
+        b.command("toolbar-button\tpip\t1", 4);
+        assert!(b.state_json().contains("\"hiddenButtons\":[\"downloads\"]"));
     }
 
     #[test]

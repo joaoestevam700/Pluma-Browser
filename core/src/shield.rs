@@ -18,6 +18,8 @@ pub struct Shield {
     pub notifications: bool,
     /// Tirar `utm_` e semelhantes do endereço que a página enxerga.
     pub strip_tracking: bool,
+    /// Esconder caixas de "Publicidade" e quadros do tamanho de anúncio.
+    pub slots: bool,
 }
 
 impl Shield {
@@ -29,6 +31,7 @@ impl Shield {
             popups: true,
             notifications: true,
             strip_tracking: true,
+            slots: true,
         }
     }
 
@@ -102,7 +105,7 @@ impl Shield {
         }
         let css = self.engine.cosmetic_css(page);
         let procedural = self.engine.procedural_rules(page);
-        if css.is_empty() && procedural.is_empty() {
+        if css.is_empty() && procedural.is_empty() && !self.slots {
             return None;
         }
         let mut script = String::new();
@@ -120,6 +123,12 @@ impl Shield {
                 "{}([{}]);",
                 include_str!("procedural.js").trim_end(),
                 rules.join(",")
+            ));
+        }
+        if self.slots {
+            script.push_str(&format!(
+                "{}({{\"labels\":true,\"frames\":true}});",
+                include_str!("slots.js").trim_end()
             ));
         }
         Some(script)

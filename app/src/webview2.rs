@@ -13,6 +13,7 @@ use pluma_core::downloads::{dialog_filter, file_name, folder, free_path, Downloa
 use pluma_core::extensions;
 use pluma_core::shield::Shield;
 use pluma_core::shortcuts;
+use pluma_core::translate;
 use tao::event_loop::EventLoopProxy;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
@@ -20,7 +21,8 @@ use webview2_com::{
     BrowserExtensionRemoveCompletedHandler, ProfileAddBrowserExtensionCompletedHandler,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler,
-    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
+    ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
+    CustomItemSelectedEventHandler, DownloadStartingEventHandler,
     FindActiveMatchIndexChangedEventHandler, FocusChangedEventHandler, FindMatchCountChangedEventHandler,
     FindStartCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler,
@@ -562,6 +564,166 @@ pub fn attach_focus(view: &WebView, id: Id, proxy: EventLoopProxy<UserEvent>) ->
         }));
         let mut token = 0i64;
         controller.add_GotFocus(&handler, &mut token)
+    }
+}
+
+/// Um item de comando do botão direito: ao escolher, o `command` vai para o navegador.
+fn menu_command_item(
+    environment: &ICoreWebView2Environment9,
+    label: &str,
+    command: String,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Result<ICoreWebView2ContextMenuItem> {
+    unsafe {
+        let item = environment.CreateContextMenuItem(
+            &HSTRING::from(label),
+            None::<&IStream>,
+            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        )?;
+        let proxy = proxy.clone();
+        let handler = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+            let _ = proxy.send_event(UserEvent::Command(command.clone()));
+            Ok(())
+        }));
+        let mut token = 0i64;
+        item.add_CustomItemSelected(&handler, &mut token)?;
+        Ok(item)
+    }
+}
+
+/// Item sem comando: separador ou submenu.
+fn menu_plain_item(
+    environment: &ICoreWebView2Environment9,
+    label: &str,
+    kind: COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND,
+) -> Result<ICoreWebView2ContextMenuItem> {
+    unsafe { environment.CreateContextMenuItem(&HSTRING::from(label), None::<&IStream>, kind) }
+}
+
+/// Acrescenta itens ao botão direito das páginas (o resto do menu é o do próprio WebView2):
+/// "Traduzir esta página" (e "Mostrar o original"), "Pesquisar" o texto escolhido, "Modo leitura"
+/// e "Imagem sobre imagem" em cima de um vídeo. Em caixas de texto o menu fica como está. Os
+/// itens só mandam comandos fixos ao navegador (o texto escolhido segue como dado para a busca).
+/// `language` é o código do idioma da tradução, lido a cada vez que o menu abre.
+pub fn attach_context_menu(
+    view: &WebView,
+    language: Rc<RefCell<String>>,
+    proxy: EventLoopProxy<UserEvent>,
+) -> Result<()> {
+    let core = view.webview().cast::<ICoreWebView2_11>()?;
+    let environment = view.environment().cast::<ICoreWebView2Environment9>()?;
+    unsafe {
+        let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let target = args.ContextMenuTarget()?;
+            let mut editable = BOOL::default();
+            target.IsEditable(&mut editable)?;
+            if editable.as_bool() {
+                return Ok(());
+            }
+            let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+            target.Kind(&mut kind)?;
+            let mut page = PWSTR::null();
+            target.PageUri(&mut page)?;
+            let page = take_pwstr(page);
+            let mut has_selection = BOOL::default();
+            target.HasSelection(&mut has_selection)?;
+            let mut selection = String::new();
+            if has_selection.as_bool() {
+                let mut text = PWSTR::null();
+                target.SelectionText(&mut text)?;
+                selection = take_pwstr(text);
+            }
+
+            let mut added: Vec<ICoreWebView2ContextMenuItem> = Vec::new();
+            let selected: String = selection.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !selected.is_empty() {
+                let short: String = selected.chars().take(28).collect();
+                let label = if selected.chars().count() > 28 {
+                    format!("Pesquisar \u{201c}{short}\u{2026}\u{201d}")
+                } else {
+                    format!("Pesquisar \u{201c}{short}\u{201d}")
+                };
+                added.push(menu_command_item(
+                    &environment,
+                    &label,
+                    format!("search-selection\t{selected}"),
+                    &proxy,
+                )?);
+            }
+            if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO {
+                added.push(menu_command_item(
+                    &environment,
+                    "Imagem sobre imagem",
+                    "pip".to_string(),
+                    &proxy,
+                )?);
+            }
+            if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE
+                || kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT
+            {
+                let code = language.borrow().clone();
+                let translated = translate::is_translated(&page);
+                let source = translate::original_url(&page).unwrap_or_else(|| page.clone());
+                if translate::translated_url(&source, &code).is_some() {
+                    if translated {
+                        added.push(menu_command_item(
+                            &environment,
+                            "Mostrar o original",
+                            "translate-undo".to_string(),
+                            &proxy,
+                        )?);
+                    }
+                    added.push(menu_command_item(
+                        &environment,
+                        &format!("Traduzir para {}", translate::language_name(&code)),
+                        format!("translate\t{code}"),
+                        &proxy,
+                    )?);
+                    let more = menu_plain_item(
+                        &environment,
+                        "Traduzir para outro idioma",
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
+                    )?;
+                    let children = more.Children()?;
+                    for (index, (other, name)) in translate::LANGUAGES.iter().enumerate() {
+                        let child = menu_command_item(
+                            &environment,
+                            name,
+                            format!("translate\t{other}"),
+                            &proxy,
+                        )?;
+                        children.InsertValueAtIndex(index as u32, &child)?;
+                    }
+                    added.push(more);
+                }
+                if page.starts_with("http://") || page.starts_with("https://") {
+                    added.push(menu_command_item(
+                        &environment,
+                        "Modo leitura",
+                        "reader".to_string(),
+                        &proxy,
+                    )?);
+                }
+            }
+            if added.is_empty() {
+                return Ok(());
+            }
+            added.push(menu_plain_item(
+                &environment,
+                "",
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+            )?);
+            let items = args.MenuItems()?;
+            for (index, item) in added.iter().enumerate() {
+                items.InsertValueAtIndex(index as u32, item)?;
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        core.add_ContextMenuRequested(&handler, &mut token)
     }
 }
 

@@ -13,13 +13,17 @@ Sem IA, sem conta, sem coleta de dados: tudo fica na sua pasta `%LOCALAPPDATA%\P
 - Tema claro/escuro automático, tela cheia (F11 e vídeos)
 - **Modo leitura** (botão do livro na barra ou F9): mostra só o título, o texto e as imagens da página, sem menus nem anúncios, com letra maior/menor e três temas de cores. Apertar de novo (ou Esc) fecha. Em páginas sem texto de leitura (painéis, aplicativos) ele só avisa
 - **Imprimir / salvar em PDF** (Ctrl+P): abre a janela de impressão do Windows; escolha a impressora "Microsoft Print to PDF" ou "Salvar como PDF" para gerar o arquivo. Com o modo leitura aberto, imprime só a leitura
-- **Imagem sobre imagem (PiP)**: o botão com o retângulo pequeno na barra procura os vídeos da página (inclusive os que ficam dentro de quadros de outros sites) e deixa flutuando o que está tocando. Se houver mais de um e nenhum (ou mais de um) estiver tocando, aparece uma faixa com a lista (título, tamanho, se está tocando) para você escolher. Clicar de novo no botão com o vídeo flutuando devolve o vídeo à página
+- **Imagem sobre imagem (PiP)**: o botão com o retângulo pequeno na barra procura os vídeos da página (inclusive os que ficam dentro de quadros de outros sites) e deixa flutuando o que está tocando. Se houver mais de um e nenhum (ou mais de um) estiver tocando, aparece uma faixa com a lista (título, tamanho, se está tocando) para você escolher. Clicar de novo no botão com o vídeo flutuando devolve o vídeo à página. **Em sites que marcam o vídeo como "não pode flutuar"** (como o Crunchyroll), o Pluma tira a marca na hora do clique; se o site travar a marca, flutua uma cópia ao vivo do vídeo. Vídeos com proteção (DRM) travados pelo site não têm como ser forçados, e o Pluma avisa o motivo
+- **Botão direito completo** na página: **Traduzir para Português** (ou o idioma escolhido em Configurações; o submenu "Traduzir para outro idioma" tem 16), **Mostrar o original**, **Pesquisar "texto selecionado"** numa aba nova, **Modo leitura** e, em cima de um vídeo, **Imagem sobre imagem**. Atalhos: **F8** traduz e **Shift+F8** volta ao original. A tradução abre a página pelo tradutor do Google (`translate.goog`): o Google passa a ver o endereço da página (só funciona em sites https, e também em aba anônima: o Google continua vendo o endereço). Em páginas que se montam sozinhas (aplicativos) a tradução pode falhar
+- **Botões da barra à sua escolha**: em Configurações → "Botões da barra", marque ou desmarque página inicial, estrela, escudo, bloquear elemento, modo leitura, imagem sobre imagem, tela dividida, histórico, favoritos, extensões e downloads. Os atalhos continuam funcionando
+- **Botões da janela na linha das abas** (minimizar, maximizar/restaurar e fechar, como nos outros navegadores). Arraste a faixa vazia para mover a janela e dê dois cliques nela para maximizar. Se preferir a barra de título comum do Windows, ligue "Usar a barra de título do Windows" em Configurações (vale na próxima abertura) ou abra o Pluma com `--barra-do-windows`
+- **Página inicial nova**: logo com a pena, nome "pluma.", busca com lupa e favoritos em quadradinhos com a inicial de cada site (claro, escuro e anônimo)
 
 **Abas**
 - **Grupos de abas**: botão direito numa aba → "Novo grupo". O grupo tem nome, uma de 8 cores, e pode ser recolhido (clique no nome do grupo), desagrupado ou fechado de uma vez. Os grupos são lembrados na próxima abertura
 - **Abas na vertical**: em Configurações, ligue "Abas na vertical" para ter a coluna de abas à esquerda
 - **Tela dividida** (Ctrl+Shift+S ou o botão ao lado do escudo): duas abas lado a lado. Por padrão divide com a aba seguinte; para escolher, clique com o botão direito na aba desejada → "Tela dividida com a aba ativa". Clicar numa das duas páginas a torna a aba ativa (é dela o endereço mostrado na barra e é nela que valem Ctrl+F, zoom e os outros atalhos)
-- **Abas em repouso**: abas paradas há 15 minutos (ajustável) liberam a memória e recarregam quando você volta. Nunca dormem se estiverem tocando áudio
+- **Abas em repouso**: abas paradas há 10 minutos (ajustável) liberam a memória e recarregam quando você volta. Nunca dormem se estiverem tocando áudio. Com a janela minimizada, todas as páginas passam para o nível de memória baixo do WebView2, e três recursos que gastam memória e rede sem você pedir (carregamento antecipado de páginas, procura por aparelhos de Cast, dicas de otimização) ficam desligados. O ganho é modesto e não foi medido no Windows
 
 **Favoritos, histórico e downloads**
 - Favoritos (Ctrl+D, painel em Ctrl+Shift+O) e histórico (Ctrl+H) com filtro
@@ -39,6 +43,7 @@ Sem IA, sem conta, sem coleta de dados: tudo fica na sua pasta `%LOCALAPPDATA%\P
 - **Só HTTPS** (opcional): abre sempre a versão segura e avisa antes de abrir um site que não tem. Não mexe em endereços da sua rede (localhost, roteador)
 - **Apagar cookies e histórico ao abrir de novo** (opcional): senhas salvas e favoritos ficam
 - **Notificações de sites bloqueadas** (ligado por padrão, em Configurações): os pedidos "permitir notificações" são recusados sozinhos. É de lá que vêm muitas "notificações falsas" e anúncios que aparecem fora do site
+- **Caixas de "Publicidade"**: o Pluma acha o espaço do anúncio pelo rótulo ("Publicidade", "Anúncio", "Sponsored"…) ou por quadros do tamanho de banner (300x250, 728x90, 160x600…) vindos de outro site, e esconde, mesmo que o site troque o nome da caixa a cada visita. Vídeos, formulários, menus e quadros de YouTube, Vimeo, captcha e do próprio site nunca são escondidos por essa busca. Liga/desliga em Configurações
 - **Bloquear elemento**: o botão de seleção na barra (ao lado do escudo) deixa você clicar no que quer esconder (um banner, um aviso, uma camada transparente por cima do site). "Maior" escolhe o bloco que contém o item e "Menor" volta ao anterior ou escolhe o que está por baixo. A regra fica guardada para aquele site em `%LOCALAPPDATA%\Pluma\meus-filtros.txt` e vale nas próximas visitas. Em Configurações dá para "Desfazer o último" ou "Apagar todos". Numa aba anônima o item some só dessa página e nada é guardado
 
 **Extensões do Chrome (experimental)**
@@ -66,6 +71,11 @@ Sem IA, sem conta, sem coleta de dados: tudo fica na sua pasta `%LOCALAPPDATA%\P
 - **Economia de memória (experimental)**, em Configurações: pede ao motor do Windows para usar menos processos. Vale na próxima abertura. O ganho é modesto e não foi medido; se algo se comportar de forma estranha, desligue
 
 O motor das páginas é o WebView2 do Windows (o mesmo do Edge), então sites e vídeos funcionam como no Edge. O Pluma é só a casca leve em volta dele. Por isso a memória que cada site usa é parecida com a de outros navegadores: o que o Pluma economiza é o que fica em volta (abas em repouso, bloqueio de anúncios, nada de serviços extras).
+
+## Como cada versão é lançada
+
+- O número da versão fica no arquivo `VERSION` e o histórico em `CHANGELOG.md`. **A cada versão eu escrevo a seção nova do changelog** (`## 0.3.0 — data`, com Novo, Bloqueador etc.) e subo o número; o Pluma mostra esse texto depois de atualizar.
+- Para publicar: troque os arquivos do repositório pelos novos e rode o fluxo "Compilar" (Actions). Se o repositório for **público**, o fluxo cria sozinho o Release com o `pluma.exe` e o Pluma de quem já usa se atualiza.
 
 ## Como instalar e usar
 
@@ -103,12 +113,12 @@ O programa fica em `app\target\release\pluma.exe`.
 
 | Pasta | Conteúdo |
 |---|---|
-| `core/` | A lógica (bloqueador, remendos das listas, abas, grupos, tela dividida, histórico, downloads, extensões, imagem sobre imagem, modo leitura, atualização do Pluma, atalhos). Só usa a biblioteca padrão do Rust e é testada em qualquer sistema |
+| `core/` | A lógica (bloqueador, remendos das listas, abas, grupos, tela dividida, histórico, downloads, extensões, imagem sobre imagem, modo leitura, caixas de publicidade (`slots.js`), tradução (`translate.rs`), atualização do Pluma, atalhos). Só usa a biblioteca padrão do Rust e é testada em qualquer sistema |
 | `app/` | A parte do Windows: janela, abas de verdade, downloads, atualização das listas e do próprio Pluma (`selfupdate.rs`), navegador padrão, instalador (`src/instalar.ps1`) e ligação com o WebView2 |
 | `ui/` | A barra de abas/endereço e a página "Nova aba" (HTML) |
 | `listas/` | Lista básica de anúncios que já vai dentro do programa |
 | `VERSION`, `CHANGELOG.md` | O número da versão e o histórico de mudanças (vão dentro do programa e do Release) |
-| `testes/` | Testes automáticos da barra, dos remendos, dos filtros avançados, do "Bloquear elemento", das janelas que abrem sozinhas, da imagem sobre imagem e do modo leitura em um navegador de verdade |
+| `testes/` | Testes automáticos da barra, dos remendos, dos filtros avançados, do "Bloquear elemento", das janelas que abrem sozinhas, da imagem sobre imagem, do modo leitura e das caixas de publicidade em um navegador de verdade |
 
 ## Limitações
 
@@ -125,5 +135,9 @@ O programa fica em `app\target\release\pluma.exe`.
 - **Imagem sobre imagem**: o Chromium só deixa um vídeo flutuar depois de um clique de verdade; o Pluma faz esse clique pelo motor do Windows. Se por algum motivo ele for recusado, aparece um botão "Flutuar este vídeo" sobre o vídeo para você clicar. Alguns sites proíbem o recurso nos vídeos deles e o Pluma avisa. Vídeos com proteção (DRM) podem não flutuar
 - **Modo leitura**: funciona bem em artigos, notícias e blogs; em páginas feitas só de painéis ou botões ele avisa que não há texto. Imagens que só carregam ao rolar podem não aparecer
 - **Atualização do Pluma**: depende de o repositório ser público (veja acima), de existir um Release com `pluma.exe` e de a internet deixar o `curl.exe` do Windows falar com o GitHub. Não atualiza as listas de bloqueio (elas têm a atualização própria) nem as extensões
+- **Só conferido por leitura do código na versão 0.3.0** (a parte do Windows não roda no ambiente onde o Pluma é feito; o resto tem testes automáticos): o **menu do botão direito** (usa a interface de menus do WebView2), os **botões da janela na linha das abas** (janela sem a barra do Windows, mover/redimensionar/maximizar) e o **nível de memória baixo com a janela minimizada**. Se a janela se comportar mal (não redimensionar, não mover), abra o Pluma com `--barra-do-windows` ou ligue "Usar a barra de título do Windows" em Configurações e me conte o que aconteceu.
+- **Tradução**: usa o tradutor do Google por endereço; não traduz sites que não são https, endereços numéricos (IP) nem páginas que já estão traduzidas, e pode falhar em aplicativos que se montam sozinhos no navegador.
+- **Imagem sobre imagem forçada**: se o site bloqueia o vídeo por uma regra do próprio navegador (política de permissões do quadro), não há como contornar; o Pluma diz que o site não permite. Vídeos com DRM travados pelo site também não.
+- **Caixas de publicidade**: a busca é genérica (rótulo + tamanho de banner de outro site). Um anúncio que não tenha rótulo, não tenha tamanho de banner e venha do mesmo site continua exigindo "Bloquear elemento" ou as listas.
 - **Painel de permissões por site** (câmera, microfone, localização): não foi feito. O Pluma já recusa notificações sozinho; para o resto, o WebView2 pergunta como de costume
 - As listas extras e do YouTube vêm de endereços da internet que podem mudar; se um endereço sair do ar, o Pluma ignora aquela lista e segue com as outras
