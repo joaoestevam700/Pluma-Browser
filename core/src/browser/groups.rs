@@ -157,6 +157,127 @@ impl Browser {
         }
     }
 
+    /// Arrastar uma aba para outro lugar da barra. `before` é a aba que vai ficar logo depois dela
+    /// (`None` = no fim). `hint` diz de que grupo a aba deve ficar quando o ponto de soltar é
+    /// ambíguo (logo no começo de um grupo ou logo antes dele); sem `hint`, o grupo é deduzido:
+    /// solta no meio de um grupo = entra nele; na ponta do próprio grupo = continua nele; em
+    /// qualquer outro lugar = sai do grupo. Os grupos sempre continuam com as abas juntas.
+    pub fn move_tab(&mut self, tab: Id, before: Option<Id>, hint: Option<u32>) -> bool {
+        let Some(from) = self.tabs.iter().position(|t| t.id == tab) else {
+            return false;
+        };
+        if before == Some(tab) || before.is_some_and(|b| self.tab(b).is_none()) {
+            return false;
+        }
+        let old = self.tabs[from].group;
+        let mut moved = self.tabs.remove(from);
+        let at = before
+            .and_then(|b| self.tabs.iter().position(|t| t.id == b))
+            .unwrap_or(self.tabs.len());
+        let left = if at > 0 { self.tabs[at - 1].group } else { 0 };
+        let right = self.tabs.get(at).map_or(0, |t| t.group);
+        let alone_in_old = old != 0 && !self.tabs.iter().any(|t| t.group == old);
+        let group = if left != 0 && left == right {
+            // no meio de um grupo (qualquer um): entra nele, senão ele seria cortado ao meio
+            left
+        } else {
+            match hint {
+                Some(0) => 0,
+                Some(h) if h != 0 && (h == left || h == right) => h,
+                _ if old != 0 && (left == old || right == old || alone_in_old) => old,
+                _ => 0,
+            }
+        };
+        moved.group = group;
+        self.tabs.insert(at, moved);
+        self.drop_empty_groups();
+        if tab == self.active {
+            self.expand_group_of(tab);
+        }
+        true
+    }
+
+    /// Arrastar um grupo inteiro: as abas dele vão juntas para antes de `before` (`None` = fim).
+    /// Se esse ponto cair no meio de outro grupo, o grupo arrastado vai para o começo dele.
+    pub fn move_group(&mut self, group: u32, before: Option<Id>) -> bool {
+        if group == 0 || self.group_pos(group).is_none() {
+            return false;
+        }
+        if before.is_some_and(|b| self.tab(b).is_none_or(|t| t.group == group)) {
+            return false;
+        }
+        let first = self.tabs.iter().position(|t| t.group == group).unwrap_or(0);
+        let mut block: Vec<super::Tab> = Vec::new();
+        let mut rest: Vec<super::Tab> = Vec::new();
+        for t in std::mem::take(&mut self.tabs) {
+            if t.group == group {
+                block.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        let mut at = before
+            .and_then(|b| rest.iter().position(|t| t.id == b))
+            .unwrap_or(rest.len());
+        // no meio de outro grupo? sobe até o começo dele
+        while at > 0 && at < rest.len() && rest[at].group != 0 && rest[at].group == rest[at - 1].group {
+            at -= 1;
+        }
+        let changed = at != first.min(rest.len());
+        rest.splice(at..at, block);
+        self.tabs = rest;
+        changed
+    }
+
+    /// Ctrl+Shift+PgUp / PgDn: leva a aba ativa uma posição para a esquerda (`-1`) ou direita (`1`).
+    /// Quem está no começo ou no fim da barra não se mexe.
+    fn shift_active_tab(&mut self, arg: &str) -> Vec<Effect> {
+        let at = self.active_index();
+        let before = match arg.trim() {
+            "-1" if at > 0 => Some(self.tabs[at - 1].id),
+            "1" if at + 1 < self.tabs.len() => self.tabs.get(at + 2).map(|t| t.id),
+            _ => return Vec::new(),
+        };
+        let id = self.active;
+        let old: Vec<Id> = self.tabs.iter().map(|t| t.id).collect();
+        self.move_tab(id, before, None);
+        let moved = self.tabs.iter().map(|t| t.id).collect::<Vec<_>>() != old;
+        if moved {
+            vec![Effect::Render]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Os comandos `tab-move` e `group-move`, vindos do arrastar da barra de abas.
+    pub(super) fn order_command(&mut self, name: &str, arg: &str) -> Vec<Effect> {
+        if name == "tab-shift" {
+            return self.shift_active_tab(arg);
+        }
+        let mut parts = arg.split('\t');
+        let first = parts.next().and_then(|v| v.parse::<u32>().ok());
+        // 0 ou vazio = no fim
+        let before = parts
+            .next()
+            .and_then(|v| v.parse::<Id>().ok())
+            .filter(|b| *b != 0);
+        let hint = parts.next().and_then(|v| v.parse::<u32>().ok());
+        let Some(first) = first else {
+            return Vec::new();
+        };
+        let before_tabs: Vec<(Id, u32)> = self.tabs.iter().map(|t| (t.id, t.group)).collect();
+        let changed = match name {
+            "tab-move" => self.move_tab(first, before, hint),
+            "group-move" => self.move_group(first, before),
+            _ => false,
+        };
+        let after: Vec<(Id, u32)> = self.tabs.iter().map(|t| (t.id, t.group)).collect();
+        if !changed || after == before_tabs {
+            return Vec::new();
+        }
+        vec![Effect::Render]
+    }
+
     pub(super) fn group_command(&mut self, name: &str, arg: &str, now: u64) -> Vec<Effect> {
         let (first, rest) = arg.split_once('\t').unwrap_or((arg, ""));
         let number = first.parse::<u32>().ok();
@@ -697,6 +818,146 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn ids(b: &Browser) -> Vec<Id> {
+        b.tabs.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn dragging_tabs_changes_their_order() {
+        let mut b = tabs(5);
+        // 1 vai para antes da 4
+        assert_eq!(b.command("tab-move\t1\t4", 2), [Effect::Render]);
+        assert_eq!(ids(&b), [2, 3, 1, 4, 5]);
+        // 0 ou vazio = no fim
+        assert_eq!(b.command("tab-move\t2\t0", 3), [Effect::Render]);
+        assert_eq!(ids(&b), [3, 1, 4, 5, 2]);
+        b.command("tab-move\t5", 4);
+        assert_eq!(ids(&b), [3, 1, 4, 2, 5]);
+        // para o começo: antes da primeira
+        b.command("tab-move\t5\t3", 5);
+        assert_eq!(ids(&b), [5, 3, 1, 4, 2]);
+        // sem mudança, ou com números que não existem: nada acontece e nada é redesenhado
+        let before = ids(&b);
+        assert!(b.command("tab-move\t5\t3", 6).is_empty());
+        assert!(b.command("tab-move\t3\t1", 6).is_empty(), "já está antes da 1");
+        assert!(b.command("tab-move\t3\t3", 6).is_empty());
+        assert!(b.command("tab-move\t99\t3", 6).is_empty());
+        assert!(b.command("tab-move\t3\t99", 6).is_empty());
+        assert!(b.command("tab-move\tabc\t3", 6).is_empty());
+        assert!(b.command("tab-move", 6).is_empty());
+        assert_eq!(ids(&b), before);
+        // a aba ativa continua a mesma
+        let active = b.active;
+        b.command("tab-move\t2\t5", 7);
+        assert_eq!(b.active, active);
+        assert_sound(&b);
+    }
+
+    #[test]
+    fn dragging_a_tab_across_groups_never_cuts_a_group() {
+        // 1  [2 3]  4  [5 6]
+        let mut b = tabs(6);
+        b.command("group-new\t2", 1);
+        b.command("group-add\t3\t1", 1);
+        b.command("group-new\t5", 1);
+        b.command("group-add\t6\t2", 1);
+        assert_eq!(order(&b), [(1, 0), (2, 1), (3, 1), (4, 0), (5, 2), (6, 2)]);
+
+        // solta no meio de um grupo: entra nele
+        b.command("tab-move\t1\t3", 2);
+        assert_eq!(order(&b), [(2, 1), (1, 1), (3, 1), (4, 0), (5, 2), (6, 2)]);
+        // tira da ponta do próprio grupo: continua nele, a menos que a barra diga que saiu
+        b.command("tab-move\t3\t4", 3);
+        assert_eq!(order(&b), [(2, 1), (1, 1), (3, 1), (4, 0), (5, 2), (6, 2)], "nada mudou de lugar");
+        b.command("tab-move\t3\t5", 3);
+        assert_eq!(order(&b), [(2, 1), (1, 1), (4, 0), (3, 0), (5, 2), (6, 2)], "longe do grupo: sai");
+        b.command("tab-move\t3\t4\t1", 4);
+        assert_eq!(order(&b), [(2, 1), (1, 1), (3, 1), (4, 0), (5, 2), (6, 2)], "voltou pelo começo/fim com a dica");
+        // ponta do próprio grupo, mas a barra diz "fora do grupo" (dica 0)
+        b.command("tab-move\t3\t4\t0", 5);
+        assert_eq!(order(&b), [(2, 1), (1, 1), (3, 0), (4, 0), (5, 2), (6, 2)]);
+        // aba solta entrando num grupo pelo começo (dica) ou ficando fora (sem dica)
+        b.command("tab-move\t4\t5", 6);
+        assert_eq!(order(&b), [(2, 1), (1, 1), (3, 0), (4, 0), (5, 2), (6, 2)], "já estava ali");
+        b.command("tab-move\t3\t5\t2", 6);
+        assert_eq!(order(&b), [(2, 1), (1, 1), (4, 0), (3, 2), (5, 2), (6, 2)], "dica entra no grupo pelo começo");
+        b.command("tab-move\t4\t3\t2", 7);
+        assert_eq!(order(&b), [(2, 1), (1, 1), (4, 2), (3, 2), (5, 2), (6, 2)]);
+        // uma dica impossível (grupo que não é vizinho) é ignorada
+        b.command("tab-move\t2\t0\t1", 8);
+        assert_eq!(order(&b), [(1, 1), (4, 2), (3, 2), (5, 2), (6, 2), (2, 0)]);
+        assert_sound(&b);
+        // um grupo que fica sem abas deixa de existir
+        assert_eq!(b.groups.len(), 2, "o grupo 1 ainda tem a aba 1");
+        b.command("tab-move\t1\t3\t5", 9);
+        assert_eq!(b.groups.len(), 1);
+        assert_sound(&b);
+    }
+
+    #[test]
+    fn keyboard_moves_the_active_tab_one_step() {
+        let mut b = tabs(4);
+        b.command("select\t2", 2);
+        assert_eq!(b.command("tab-shift\t1", 3), [Effect::Render]);
+        assert_eq!(ids(&b), [1, 3, 2, 4]);
+        b.command("tab-shift\t1", 4);
+        assert_eq!(ids(&b), [1, 3, 4, 2]);
+        assert!(b.command("tab-shift\t1", 5).is_empty(), "no fim não anda");
+        b.command("tab-shift\t-1", 6);
+        b.command("tab-shift\t-1", 7);
+        b.command("tab-shift\t-1", 8);
+        assert_eq!(ids(&b), [2, 1, 3, 4]);
+        assert!(b.command("tab-shift\t-1", 9).is_empty(), "no começo não anda");
+        assert!(b.command("tab-shift\tx", 9).is_empty());
+        assert_eq!(b.active, 2);
+        assert_sound(&b);
+    }
+
+    #[test]
+    fn a_group_of_one_tab_moves_as_a_group() {
+        let mut b = tabs(4);
+        b.command("group-new\t2", 1);
+        assert_eq!(order(&b), [(1, 0), (2, 1), (3, 0), (4, 0)]);
+        b.command("tab-move\t2\t0", 2);
+        assert_eq!(order(&b), [(1, 0), (3, 0), (4, 0), (2, 1)], "continua no grupo mesmo longe de tudo");
+        assert_eq!(b.groups.len(), 1);
+        assert_sound(&b);
+    }
+
+    #[test]
+    fn dragging_a_whole_group() {
+        // 1  [2 3]  4  [5 6]
+        let mut b = tabs(6);
+        b.command("group-new\t2", 1);
+        b.command("group-add\t3\t1", 1);
+        b.command("group-new\t5", 1);
+        b.command("group-add\t6\t2", 1);
+        // o grupo 1 vai para antes da 5 (começo do grupo 2)
+        assert_eq!(b.command("group-move\t1\t5", 2), [Effect::Render]);
+        assert_eq!(ids(&b), [1, 4, 2, 3, 5, 6]);
+        // soltar no meio do outro grupo (antes da 6): vai para o começo dele
+        assert!(b.command("group-move\t1\t6", 3).is_empty());
+        assert_eq!(ids(&b), [1, 4, 2, 3, 5, 6], "mesma posição: o começo do grupo 2 é logo depois dele");
+        assert!(b.command("group-move\t1\t3", 3).is_empty(), "antes de uma aba do próprio grupo: nada muda");
+        assert_eq!(ids(&b), [1, 4, 2, 3, 5, 6]);
+        b.command("group-move\t1\t0", 4);
+        assert_eq!(ids(&b), [1, 4, 5, 6, 2, 3], "no fim");
+        b.command("group-move\t1\t5", 5);
+        assert_eq!(ids(&b), [1, 4, 2, 3, 5, 6]);
+        // o grupo 2 solto no meio do grupo 1 (antes da 3) vai para o começo dele (antes da 2)
+        b.command("group-move\t2\t3", 5);
+        assert_eq!(ids(&b), [1, 4, 5, 6, 2, 3]);
+        // grupo 1 inexistente, aba que não existe, número ruim
+        assert!(b.command("group-move\t9\t1", 6).is_empty());
+        assert!(b.command("group-move\t1\t99", 6).is_empty());
+        assert!(b.command("group-move\t0\t1", 6).is_empty());
+        assert!(b.command("group-move\tx", 6).is_empty());
+        // o grupo 2 (5 6) para antes da 1: tudo junto
+        b.command("group-move\t2\t1", 7);
+        assert_eq!(ids(&b), [5, 6, 1, 4, 2, 3]);
+        assert_sound(&b);
+    }
+
     /// Operações aleatórias nunca podem separar as abas de um grupo nem deixar grupo vazio.
     #[test]
     fn random_operations_keep_groups_together() {
@@ -735,6 +996,15 @@ mod tests {
                     8 => "new".to_string(),
                     9 => format!("select\t{tab}"),
                     10 => "next".to_string(),
+                    11 if random(2) == 0 => {
+                        let before = ids[random(ids.len())];
+                        match random(4) {
+                            0 => format!("group-move\t{group}\t{before}"),
+                            1 => format!("tab-move\t{tab}\t0"),
+                            2 => format!("tab-move\t{tab}\t{before}\t{group}"),
+                            _ => format!("tab-move\t{tab}\t{before}"),
+                        }
+                    }
                     _ => format!("tab-menu\t{tab}"),
                 };
                 if b.command(&command, step).contains(&Effect::Quit) {

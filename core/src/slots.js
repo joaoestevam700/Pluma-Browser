@@ -8,6 +8,10 @@
 //      (300x250, 728x90, 160x600...), que não seja de um serviço conhecido (vídeo, mapa,
 //      captcha, pagamento...): some o quadro e a caixa vazia que o envolve.
 //
+// Depois de achar o anúncio, sobe pelas caixas que só existem para segurá-lo (a caixa que tem só
+// ele e o rótulo "Publicidade", mesmo escrito por CSS) e esconde a mais alta: assim não sobram o
+// rótulo nem o espaço em branco do tamanho do anúncio.
+//
 // Só esconde (display:none por CSSOM, que a política de segurança do site não bloqueia). Nunca
 // mexe em <video>, formulários, <main> nem <article>. Roda em páginas em que o bloqueador está
 // ligado e a opção "Esconder caixas de publicidade" também.
@@ -48,6 +52,64 @@
     var MEDIA = 'iframe,ins,img,canvas,embed,object,svg,picture';
     var NEVER = 'video,audio,form,input,textarea,select,button,h1,h2,main,article,nav,[role=main],[role=navigation]';
     function viewportArea() { return Math.max(1, window.innerWidth * window.innerHeight); }
+
+    // ----- caixa que só serve para segurar o anúncio -----
+    var CONTENT = 'a[href],iframe,img,canvas,video,audio,svg,picture,embed,object,input,button,select,textarea,form,nav,h1,h2,h3,h4,h5,h6,ul,ol,table,[role=button],[role=link]';
+    // Há, em `parent`, algo visível fora de `inner` que não seja só o rótulo "Publicidade"?
+    function hasOtherContent(parent, inner) {
+      var list = parent.querySelectorAll(CONTENT);
+      for (var i = 0; i < list.length; i++) {
+        var n = list[i];
+        if (n === inner || inner.contains(n)) continue;
+        var r = n.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue; // escondido
+        // ícone pequeno (o "i" do anúncio, por exemplo) não é conteúdo
+        if (r.width <= 24 && r.height <= 24 && !n.matches('input,button,select,textarea')) continue;
+        return true;
+      }
+      var walker = document.createTreeWalker(parent, NodeFilter.SHOW_TEXT, {
+        acceptNode: function (t) {
+          if (inner.contains(t)) return NodeFilter.FILTER_REJECT;
+          var pe = t.parentElement;
+          if (!pe || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(pe.nodeName)) return NodeFilter.FILTER_REJECT;
+          if (pe.getClientRects().length === 0) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      });
+      var text = '', t;
+      while ((t = walker.nextNode())) {
+        text += ' ' + t.nodeValue;
+        if (text.length > 400) return true;
+      }
+      text = norm(text);
+      return text !== '' && !LABEL.test(text);
+    }
+    // A caixa mais alta que só tem `el` (e talvez o rótulo "Publicidade"). Devolve `el` se não houver.
+    function pureWrapper(el) {
+      var start = el.getBoundingClientRect(), best = el, node = el;
+      for (var hops = 0; hops < 5; hops++) {
+        var parent = node.parentElement;
+        if (!parent || parent === document.body || parent === document.documentElement) break;
+        if (parent.matches('main,article,form,nav,[role=main],[role=navigation]')) break;
+        if (hasOtherContent(parent, node)) break;
+        var r = parent.getBoundingClientRect();
+        if (r.height > start.height + 260 || r.width * r.height > viewportArea() * 0.5) break;
+        best = node = parent;
+      }
+      return best;
+    }
+    // Um rótulo "Publicidade" que ficou sozinho ao lado de um anúncio que já escondemos.
+    function besideHiddenSlot(label) {
+      var node = label;
+      for (var hops = 0; hops < 3; hops++) {
+        var parent = node.parentElement;
+        if (!parent || parent === document.body || parent === document.documentElement) return false;
+        if (parent.matches('main,article,form,nav,[role=main],[role=navigation]')) return false;
+        if (parent.querySelector('[data-pluma-slot]')) return true;
+        node = parent;
+      }
+      return false;
+    }
 
     // ----- 1. rótulos -----
     function slotAfterLabel(label) {
@@ -92,8 +154,18 @@
       }
       found.forEach(function (label) {
         var parts = slotAfterLabel(label);
-        parts.forEach(hide);
-        if (parts.length) hide(label);
+        if (!parts.length && label.querySelector(MEDIA) && !label.querySelector(NEVER)) {
+          // o próprio elemento do rótulo é a caixa do anúncio (texto + quadro dentro dele)
+          var lr = label.getBoundingClientRect();
+          if (lr.width * lr.height <= viewportArea() * 0.6 && lr.height <= 900) parts = [label];
+        }
+        if (parts.length) {
+          parts.slice(1).forEach(hide);
+          hide(pureWrapper(parts[0]));
+          hide(label);
+        } else if (besideHiddenSlot(label)) {
+          hide(label);
+        }
       });
     }
 
@@ -145,7 +217,7 @@
     function scanFrames() {
       var frames = document.querySelectorAll('iframe');
       for (var i = 0; i < frames.length && i < 300; i++) {
-        if (frameLooksLikeAd(frames[i])) hide(boxAround(frames[i]));
+        if (frameLooksLikeAd(frames[i])) hide(pureWrapper(boxAround(frames[i])));
       }
     }
 
@@ -157,8 +229,9 @@
       if (now - windowStart > 60000) { windowStart = now; runs = 0; }
       if (++runs > 40) return;
       try {
-        if (CFG.labels) scanLabels();
+        // primeiro os quadros: o rótulo que sobrar ao lado de um quadro escondido vai junto
         if (CFG.frames) scanFrames();
+        if (CFG.labels) scanLabels();
       } catch (e) { /* uma página estranha não pode quebrar o resto */ }
     }
     function later(delay) {

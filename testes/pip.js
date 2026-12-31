@@ -21,9 +21,11 @@ const STUBS = `
   HTMLVideoElement.prototype.requestPictureInPicture = function () {
     var video = this;
     var name = video.id || (video.srcObject ? 'cópia' : '?');
-    if (video.disablePictureInPicture) {
+    // como o Chromium de verdade: quem vale é o ATRIBUTO, não o que a propriedade devolve
+    if (video.hasAttribute('disablepictureinpicture') || video.hasAttribute('data-refuse') ||
+        (video.hasAttribute('data-late') && video.readyState === 0)) {
       window.__pipLog.push('recusou: ' + name);
-      return Promise.reject(new DOMException('o site proibiu', 'InvalidStateError'));
+      return Promise.reject(new DOMException('o motor recusou', 'InvalidStateError'));
     }
     if (!navigator.userActivation.isActive) {
       window.__pipLog.push('sem gesto: ' + name);
@@ -65,7 +67,7 @@ const PAGES = {
     ${VIDEO('v-paused', 320, 180, 'src="data:video/webm;base64,AAAA" data-vw="640" data-vh="360"')}
     ${VIDEO('v-tiny', 50, 30, 'data-playing')}
     ${VIDEO('v-off', 400, 220, 'data-playing data-vw="800" data-vh="450" disablepictureinpicture')}
-    ${VIDEO('v-locked', 360, 200, 'data-playing data-vw="800" data-vh="450" disablepictureinpicture')}
+    ${VIDEO('v-locked', 360, 200, 'data-playing data-vw="800" data-vh="450" disablepictureinpicture data-refuse')}
     ${VIDEO('v-drm', 340, 190, 'data-playing data-vw="800" data-vh="450" data-drm disablepictureinpicture')}
     ${VIDEO('v-empty', 400, 220)}
     <iframe id="same" src="https://p1.test/frame-a" style="width:640px;height:360px;border:0;display:block"></iframe>
@@ -88,6 +90,32 @@ const PAGES = {
   'deep.test/frame-c': `<!doctype html><body style="margin:0">${VIDEO('v-deep', 280, 150, 'data-playing data-vw="640" data-vh="360"')}</body>`,
   'nopip.test/': `<!doctype html><title>quadro proibido</title><body style="margin:0">${VIDEO('v-nopip', 400, 220, 'data-playing data-vw="800" data-vh="450"')}</body>`,
   'empty.test/': `<!doctype html><title>sem vídeo</title><p>nada aqui</p>`,
+  'allow.test/': `<!doctype html><title>quadros</title><body>
+    <iframe id="a1" src="https://empty.test/"></iframe>
+    <iframe id="a2" src="https://empty.test/" allow="fullscreen; picture-in-picture 'none'"></iframe>
+    <iframe id="a3" src="https://empty.test/" allow="autoplay; encrypted-media"></iframe>
+    <div id="caixa"></div></body>`,
+  'extra.test/': `<!doctype html><title>extra</title><body style="margin:0">
+    ${VIDEO('v-fight', 420, 230, 'data-playing data-vw="800" data-vh="450" aria-label="fight"')}
+    ${VIDEO('v-drm-no', 410, 225, 'data-playing data-drm data-refuse data-vw="800" data-vh="450" aria-label="drm"')}
+    ${VIDEO('v-late', 400, 220, 'src="data:video/webm;base64,AAAA" data-late data-vw="800" data-vh="450" aria-label="late"')}
+    <script>
+      // um site que recoloca a marca na hora e faz as duas primeiras remoções não pegarem
+      var fight = document.getElementById('v-fight'), real = fight.removeAttribute;
+      window.__removeCalls = 0;
+      fight.removeAttribute = function (name) {
+        if (/disablepictureinpicture/i.test(name) && window.__removeCalls++ < 2) return;
+        return real.call(this, name);
+      };
+      Object.defineProperty(fight, 'disablePictureInPicture', { get: function () { return this.hasAttribute('disablepictureinpicture'); }, set: function () {} });
+      setTimeout(function () { fight.setAttribute('disablepictureinpicture', ''); }, 60);
+      // um vídeo que só fica pronto quando a página manda
+      window.__metaReady = function () {
+        var late = document.getElementById('v-late');
+        late.setAttribute('data-playing', '');
+        late.dispatchEvent(new Event('loadedmetadata'));
+      };
+    </script></body>`,
 };
 
 let failures = 0;
@@ -178,7 +206,7 @@ async function step(name, fn) {
     await page.mouse.click(ready.x + ready.w / 2, ready.y + ready.h / 2);
     const done = await reply(token, 'done');
     assert.deepEqual(done, { ok: true, why: 'enter' });
-    assert.deepEqual(await log(), [expectedLog]);
+    assert.deepEqual(await log(), [].concat(expectedLog));
     return token;
   }
 
@@ -226,18 +254,20 @@ async function step(name, fn) {
 
   await step('vídeo que o site marcou como proibido: a marca sai e ele flutua', async () => {
     await page.evaluate(() => window.scrollTo(0, 0));
-    assert.equal(await page.evaluate(() => document.getElementById('v-off').hasAttribute('disablepictureinpicture')), true);
+    // a vigia do Pluma já tirou a marca quando a página carregou (e a tiraria de novo se o site a recolocasse)
+    assert.equal(await page.evaluate(() => document.getElementById('v-off').hasAttribute('disablepictureinpicture')), false);
+    await page.evaluate(() => document.getElementById('v-off').setAttribute('disablepictureinpicture', ''));
     await floatVia(found.result.items[3], 'flutuou: v-off');
     assert.equal(await page.evaluate(() => document.getElementById('v-off').hasAttribute('disablepictureinpicture')), false, 'a marca foi tirada');
   });
 
-  await step('marca travada pelo site (sem como tirar), vídeo sem proteção: flutua uma cópia ao vivo e o som fica na página', async () => {
+  await step('o motor recusa o vídeo mesmo sem a marca, vídeo sem proteção: flutua uma cópia ao vivo e o som fica na página', async () => {
     await page.evaluate(() => {
       window.scrollTo(0, 0);
       window.__paused = 0;
       document.getElementById('v-locked').pause = function () { window.__paused++; };
     });
-    await floatVia(found.result.items[4], 'flutuou: cópia');
+    await floatVia(found.result.items[4], ['recusou: v-locked', 'flutuou: cópia']);
     const state = await page.evaluate(() => {
       const copy = [...document.querySelectorAll('video')].find(v => v.srcObject);
       const info = { copy: !!copy, copyMuted: copy.muted, originalMuted: document.getElementById('v-locked').muted };
@@ -251,16 +281,13 @@ async function step(name, fn) {
     assert.equal(await page.evaluate(() => [...document.querySelectorAll('video')].filter(v => v.srcObject).length), 0, 'a cópia some quando a janelinha fecha');
   });
 
-  await step('marca travada e vídeo protegido (DRM): não finge que deu certo, avisa o motivo', async () => {
+  await step('vídeo protegido (DRM) com a marca e a propriedade mentirosa do site: flutua pelo próprio navegador, sem cópia', async () => {
     await page.evaluate(() => window.scrollTo(0, 0));
-    const item = found.result.items[5];
-    const token = nextToken();
-    await page.evaluate(([t, p, i]) => window.__plumaPip.arm(t, p, i), [token, item.p, item.i]);
-    const ready = await reply(token, 'ready');
-    await page.mouse.click(ready.x + ready.w / 2, ready.y + ready.h / 2);
-    assert.deepEqual(await reply(token, 'done'), { ok: false, why: 'protected' });
-    assert.deepEqual(await log(), []);
-    assert.equal(await page.evaluate(() => [...document.querySelectorAll('video')].filter(v => v.srcObject).length), 0, 'nenhuma cópia ficou na página');
+    assert.equal(await page.evaluate(() => document.getElementById('v-drm').disablePictureInPicture), true, 'o site mente na propriedade');
+    await floatVia(found.result.items[5], 'flutuou: v-drm');
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll('video')].filter(v => v.srcObject).length), 0, 'nenhuma cópia: DRM não é copiado');
+    await page.evaluate(() => document.exitPictureInPicture());
+    await log();
   });
 
   await step('armado e ninguém clica: expira, sem flutuar e sem deixar a página presa', async () => {
@@ -324,6 +351,94 @@ async function step(name, fn) {
     await other.evaluate(t => window.__plumaPip.scan(t), token);
     assert.deepEqual(await reply(token, 'scan'), { items: [], off: 1 });
     await other.close();
+  });
+
+  await step('vigia: o site recoloca a marca do vídeo e ela sai de novo; um site que briga sem parar não trava a página', async () => {
+    await page.goto('https://p1.test/');
+    await page.evaluate(() => {
+      const v = document.getElementById('v-main');
+      v.setAttribute('disablepictureinpicture', '');
+    });
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => document.getElementById('v-main').hasAttribute('disablepictureinpicture')), false, 'a vigia tirou a marca');
+    // um site que recoloca a marca toda vez que ela sai (briga sem fim)
+    await page.evaluate(() => {
+      const v = document.getElementById('v-tiny');
+      window.__fights = 0;
+      new MutationObserver(() => { if (!v.hasAttribute('disablepictureinpicture')) { window.__fights++; v.setAttribute('disablepictureinpicture', ''); } })
+        .observe(v, { attributes: true, attributeFilter: ['disablepictureinpicture'] });
+      v.setAttribute('disablepictureinpicture', '');
+    });
+    await page.waitForTimeout(300);
+    const fights = await page.evaluate(() => window.__fights);
+    assert.ok(fights > 3 && fights < 60, 'a vigia desiste depois de um número de tentativas: ' + fights);
+    const alive = await Promise.race([page.evaluate(() => 1 + 1), new Promise(r => setTimeout(() => r('travou'), 4000))]);
+    assert.equal(alive, 2, 'a página continua respondendo');
+  });
+
+  await step('quadros: o Pluma põe picture-in-picture no allow dos quadros que a página cria, mesmo os criados depois', async () => {
+    const extra = await context.newPage();
+    await extra.exposeFunction('__ipc', m => messages.push(m));
+    await extra.goto('https://allow.test/');
+    await extra.evaluate(() => {
+      const mk = (id, allow) => {
+        const f = document.createElement('iframe');
+        f.id = id; f.src = 'https://empty.test/'; if (allow !== null) f.setAttribute('allow', allow);
+        document.body.appendChild(f);
+      };
+      mk('a4', null);
+      document.getElementById('caixa').innerHTML = '<iframe id="a5" src="https://empty.test/"></iframe>';
+      document.getElementById('a1').setAttribute('allow', "picture-in-picture 'none'");   // o site tenta proibir de novo
+    });
+    await extra.waitForTimeout(150);
+    const allows = await extra.evaluate(() => Object.fromEntries([...document.querySelectorAll('iframe')].map(f => [f.id, f.getAttribute('allow')])));
+    assert.deepEqual(allows, {
+      a1: 'picture-in-picture *',
+      a2: 'fullscreen; picture-in-picture *',
+      a3: 'autoplay; encrypted-media; picture-in-picture *',
+      a4: 'picture-in-picture *',
+      a5: 'picture-in-picture *',
+    });
+    await extra.close();
+  });
+
+  const extraPage = 'https://extra.test/';
+  await step('tentativas: marca que o site recoloca na hora, vídeo que ainda não carregou e vídeo protegido que o motor recusa', async () => {
+    await page.goto(extraPage);
+    await page.waitForTimeout(250);
+    const list = (await scan()).result.items;
+    const by = name => list.find(i => i.t === name);
+    assert.equal(list.length, 3, JSON.stringify(list));
+
+    // 1. o site briga: as duas primeiras tentativas de tirar a marca não pegam; o Pluma tenta de novo
+    await floatVia(by('fight'), ['recusou: v-fight', 'flutuou: v-fight']);
+    await page.evaluate(() => document.exitPictureInPicture());
+    await log();
+    assert.equal(await page.evaluate(() => window.__removeCalls >= 2), true, 'precisou de mais de uma tentativa');
+
+    // 2. o vídeo ainda não tem imagem: espera carregar e tenta de novo
+    const late = by('late');
+    const token = nextToken();
+    await page.evaluate(([t, p, i]) => window.__plumaPip.arm(t, p, i), [token, late.p, late.i]);
+    const ready = await reply(token, 'ready');
+    await page.mouse.click(ready.x + ready.w / 2, ready.y + ready.h / 2);
+    await page.waitForTimeout(250);
+    assert.equal(await reply(token, 'done', 300), null, 'ainda esperando o vídeo carregar');
+    await page.evaluate(() => window.__metaReady());
+    assert.deepEqual(await reply(token, 'done'), { ok: true, why: 'enter' });
+    assert.ok((await log()).includes('flutuou: v-late'));
+    await page.evaluate(() => document.exitPictureInPicture());
+    await log();
+
+    // 3. protegido (DRM) e o motor recusa: o motivo vem inteiro, sem cópia
+    const drm = by('drm');
+    const t3 = nextToken();
+    await page.evaluate(([t, p, i]) => window.__plumaPip.arm(t, p, i), [t3, drm.p, drm.i]);
+    const r3 = await reply(t3, 'ready');
+    await page.mouse.click(r3.x + r3.w / 2, r3.y + r3.h / 2);
+    assert.deepEqual(await reply(t3, 'done'), { ok: false, why: 'drmInvalidStateError' });
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll('video')].filter(v => v.srcObject).length), 0, 'DRM nunca vira cópia');
+    await log();
   });
 
   await step('página sem vídeo: lista vazia, sem erro', async () => {

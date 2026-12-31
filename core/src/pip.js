@@ -8,6 +8,12 @@
 //                               (o Chromium só deixa isso acontecer depois de um clique do usuário);
 //   fallback(senha, caminho, n) plano B: põe um botão "Flutuar este vídeo" sobre o vídeo para a pessoa clicar.
 //
+// Em todo quadro, desde o começo, ela também mantém duas travas dos sites fora do caminho: tira a marca
+// `disablepictureinpicture` dos vídeos (e de novo se o site a recolocar) e põe `picture-in-picture` no
+// `allow` dos quadros que a página criar (sem isso o player de dentro de um quadro não pode flutuar).
+// O vídeo protegido (DRM) flutua pelo próprio navegador, como qualquer outro: o Pluma não copia nem
+// quebra proteção de conteúdo, só impede que o site desligue o botão.
+//
 // Só quadro principal fala com o navegador (`window.ipc`); os quadros de dentro conversam com ele por
 // postMessage, que funciona entre sites diferentes. Nada que vem da página é executado: só números,
 // textos curtos e posições. A "senha" vem do navegador e só vale para a operação em andamento.
@@ -34,6 +40,55 @@
     function iframes() {
       return Array.prototype.slice.call(document.querySelectorAll('iframe,frame'), 0, MAX_FRAMES);
     }
+
+    // ----- vigias que impedem o site de travar o modo flutuante -----
+    var PIP_ALLOW = /(^|;)\s*picture-in-picture(\s[^;]*)?\s*(?=;|$)/gi;
+    function allowPip(frame) {
+      try {
+        var allow = frame.getAttribute('allow') || '';
+        if (/(^|;)\s*picture-in-picture\s+\*\s*(;|$)/i.test(allow)) return;
+        var rest = allow.replace(PIP_ALLOW, '').replace(/^[\s;]+|[\s;]+$/g, '');
+        frame.setAttribute('allow', (rest ? rest + '; ' : '') + 'picture-in-picture *');
+      } catch (e) { /* ignora */ }
+    }
+    var relocked = typeof WeakMap === 'function' ? new WeakMap() : null;
+    function unlockWatch(video) {
+      try {
+        if (!video.hasAttribute('disablepictureinpicture')) return;
+        // um site que recoloca a marca sem parar não prende o navegador num laço
+        var times = relocked ? (relocked.get(video) || 0) : 0;
+        if (times >= 25) return;
+        if (relocked) relocked.set(video, times + 1);
+        video.removeAttribute('disablepictureinpicture');
+      } catch (e) { /* ignora */ }
+    }
+    function sweep(node) {
+      if (!node || node.nodeType !== 1) return;
+      var name = node.localName;
+      if (name === 'iframe' || name === 'frame') allowPip(node);
+      else if (name === 'video') unlockWatch(node);
+      if (!node.childElementCount) return;
+      var frames = node.getElementsByTagName('iframe');
+      for (var i = 0; i < frames.length && i < MAX_FRAMES * 5; i++) allowPip(frames[i]);
+      var videos = node.getElementsByTagName('video');
+      for (var j = 0; j < videos.length && j < MAX_VIDEOS; j++) unlockWatch(videos[j]);
+    }
+    function watchPage() {
+      if (typeof MutationObserver !== 'function') return;
+      new MutationObserver(function (records) {
+        var budget = 300;
+        for (var i = 0; i < records.length && budget > 0; i++) {
+          var r = records[i];
+          if (r.type === 'attributes') {
+            if (r.attributeName === 'allow') allowPip(r.target);
+            else unlockWatch(r.target);
+            continue;
+          }
+          for (var k = 0; k < r.addedNodes.length && budget-- > 0; k++) sweep(r.addedNodes[k]);
+        }
+      }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['allow', 'disablepictureinpicture'] });
+    }
+    watchPage();
 
     // ----- achar e descrever os vídeos de um documento -----
     function collect(root, out, budget) {
@@ -158,13 +213,21 @@
       }
     }
     // Sites que não querem o vídeo flutuando marcam o <video> com `disablePictureInPicture`. A pessoa
-    // pediu, então a marca sai. Devolve false se o site a travou de um jeito que não sai.
+    // pediu, então a marca sai (propriedade e atributo, que é o que o navegador consulta).
     function unlock(video) {
       try {
-        if (video.disablePictureInPicture) video.disablePictureInPicture = false;
+        video.disablePictureInPicture = false;
+      } catch (e) { /* ignora */ }
+      try {
         video.removeAttribute('disablepictureinpicture');
       } catch (e) { /* ignora */ }
-      return !video.disablePictureInPicture;
+    }
+    // O navegador consulta o atributo, não o que a propriedade devolve: um site pode mentir na
+    // propriedade (getter próprio), então a trava de verdade é a do atributo.
+    function locked(video) {
+      try {
+        return video.hasAttribute('disablepictureinpicture');
+      } catch (e) { return false; }
     }
     // Plano C, só para vídeo sem proteção (DRM): flutua uma cópia viva do vídeo (captureStream).
     // O som continua saindo do vídeo da página; tocar/pausar na janelinha vale para os dois.
@@ -201,6 +264,40 @@
       else copy.addEventListener('loadedmetadata', enter, { once: true });
       try { var p = copy.play(); if (p && p.catch) p.catch(function () { /* o autoplay pode recusar: o PiP não precisa tocar */ }); } catch (e) { /* ignora */ }
     }
+    // O motivo da falha em palavras curtas (só letras e números, que é o que o navegador aceita).
+    // "drm" na frente = o vídeo é protegido; "policy" = o quadro inteiro foi proibido pelo site.
+    function reason(video, e) {
+      var name = String(e && e.name || 'error').replace(/[^A-Za-z0-9]/g, '').slice(0, 30) || 'error';
+      if (document.pictureInPictureEnabled === false) return 'policy';
+      return (video.mediaKeys ? 'drm' : '') + name;
+    }
+    // Entra no modo flutuante pelo próprio navegador (vale também para vídeo com DRM). A marca do site é
+    // tirada antes de cada tentativa e, se o motor disser que o vídeo ainda não está pronto ou que a
+    // marca voltou, tenta de novo logo em seguida (o clique da pessoa vale por alguns segundos).
+    function enter(video, tries, done) {
+      unlock(video);
+      var request;
+      try {
+        request = video.requestPictureInPicture();
+      } catch (e) { return done(false, reason(video, e)); }
+      request.then(function () { done(true, 'enter'); }, function (e) {
+        var invalid = e && e.name === 'InvalidStateError';
+        if (invalid && tries > 0) {
+          if (video.readyState === 0) {
+            // ainda sem imagem: espera o vídeo carregar um pouco
+            var waited = false;
+            var go = function () { if (waited) return; waited = true; clearTimeout(t); enter(video, tries - 1, done); };
+            var t = setTimeout(go, 1500);
+            video.addEventListener('loadedmetadata', go, { once: true });
+            return;
+          }
+          if (locked(video)) return setTimeout(function () { enter(video, tries - 1, done); }, 30);
+        }
+        // sem DRM, ainda dá para flutuar uma cópia do vídeo
+        if (invalid && !video.mediaKeys) return viaCopy(video, done);
+        done(false, reason(video, e));
+      });
+    }
     function float(video, token) {
       function done(ok, why) { deliver(token, ok, why); }
       try {
@@ -209,12 +306,7 @@
           return;
         }
         if (typeof video.requestPictureInPicture !== 'function') return done(false, 'unsupported');
-        if (!unlock(video)) return viaCopy(video, done);
-        video.requestPictureInPicture().then(function () { done(true, 'enter'); }, function (e) {
-          // o site pôs a marca de volta na hora (ou o motor recusou por causa dela): tenta a cópia
-          if (e && e.name === 'InvalidStateError' && video.disablePictureInPicture) return viaCopy(video, done);
-          done(false, e && e.name || 'error');
-        });
+        enter(video, 3, done);
       } catch (e) { done(false, 'error'); }
     }
     function armHere(token, index) {

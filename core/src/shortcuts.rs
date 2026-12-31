@@ -3,6 +3,8 @@
 /// Devolve o comando do atalho, ou `None` para deixar a página receber a tecla.
 pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
     const TAB: u32 = 0x09;
+    const PAGE_UP: u32 = 0x21;
+    const PAGE_DOWN: u32 = 0x22;
     const HOME: u32 = 0x24;
     const LEFT: u32 = 0x25;
     const RIGHT: u32 = 0x27;
@@ -45,6 +47,11 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
             (false, 0x30 | NUMPAD_0) => "zoom\treset",
             (true, _) if letter('O') => "panel\tbookmarks",
             (true, _) if letter('S') => "split",
+            // como no Chrome: Ctrl+PgUp/PgDn trocam de aba; com Shift, levam a aba para o lado
+            (false, PAGE_UP) => "prev",
+            (false, PAGE_DOWN) => "next",
+            (true, PAGE_UP) => "tab-shift\t-1",
+            (true, PAGE_DOWN) => "tab-shift\t1",
             (false, TAB) => "next",
             (true, TAB) => "prev",
             (false, 0x31..=0x39) => NTH[(key - 0x31) as usize],
@@ -82,6 +89,11 @@ mod tests {
         assert_eq!(command('T' as u32, true, true, false), Some("reopen"));
         assert_eq!(command(0x09, true, true, false), Some("prev"));
         assert_eq!(command(0x33, true, false, false), Some("nth\t3"));
+        assert_eq!(command(0x21, true, false, false), Some("prev"));
+        assert_eq!(command(0x22, true, false, false), Some("next"));
+        assert_eq!(command(0x21, true, true, false), Some("tab-shift\t-1"));
+        assert_eq!(command(0x22, true, true, false), Some("tab-shift\t1"));
+        assert_eq!(command(0x22, false, false, false), None, "PgDn sozinho é da página");
         assert_eq!(command(0x25, false, false, true), Some("back"));
         assert_eq!(command('J' as u32, true, false, false), Some("panel\tdownloads"));
         assert_eq!(command('J' as u32, false, false, false), None);

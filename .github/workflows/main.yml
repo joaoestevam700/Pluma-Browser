@@ -41,7 +41,7 @@ jobs:
           $raiz = $achados[0].Directory.Parent.FullName
           Write-Host "Projeto encontrado em: $raiz"
           $faltando = @()
-          foreach ($f in 'app/Cargo.toml', 'app/Cargo.lock', 'app/build.rs', 'app/icone.ico',
+          foreach ($f in 'app/Cargo.toml', 'app/Cargo.lock', 'app/build.rs', 'app/icone.ico', 'app/icone-32.rgba',
                          'app/src/main.rs', 'app/src/window.rs', 'app/src/webview2.rs',
                          'app/src/updater.rs', 'app/src/dialogs.rs', 'app/src/importer.rs',
                          'core/Cargo.toml', 'core/Cargo.lock', 'core/src/scriptlets.js', 'ui/toolbar.html',

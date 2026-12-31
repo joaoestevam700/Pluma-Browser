@@ -241,28 +241,16 @@ fn place(view: &WebView, area: Option<Area>) {
     }
 }
 
-/// Ícone desenhado em código: uma pena branca sobre um quadrado verde-azulado.
+/// O ícone pequeno da janela: o mesmo logo da página inicial (pena branca num quadrado verde-azulado),
+/// já desenhado em 32x32 e guardado em `icone-32.rgba` (4 bytes por ponto: vermelho, verde, azul,
+/// transparência). O ícone grande (barra de tarefas) vem do `icone.ico` dentro do `pluma.exe`.
 fn icon() -> Option<Icon> {
-    const SIZE: i32 = 32;
-    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            // coordenadas giradas 45 graus: "along" segue a haste, "across" é a largura
-            let along = (x - y) as f32 / 1.414;
-            let across = (x + y - (SIZE - 1)) as f32 / 1.414;
-            let feather = (along / 13.0).powi(2) + (across / 5.5).powi(2) <= 1.0;
-            let shaft = across.abs() < 0.8 && along.abs() < 16.0;
-            let color: [u8; 4] = if shaft {
-                [15, 118, 110, 255]
-            } else if feather {
-                [255, 253, 249, 255]
-            } else {
-                [15, 118, 110, 255]
-            };
-            pixels.extend_from_slice(&color);
-        }
+    const SIZE: u32 = 32;
+    let pixels = include_bytes!("../icone-32.rgba");
+    if pixels.len() != (SIZE * SIZE * 4) as usize {
+        return None;
     }
-    Icon::from_rgba(pixels, SIZE as u32, SIZE as u32).ok()
+    Icon::from_rgba(pixels.to_vec(), SIZE, SIZE).ok()
 }
 
 fn data_dir() -> PathBuf {

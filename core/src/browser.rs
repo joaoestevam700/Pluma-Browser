@@ -1128,6 +1128,7 @@ impl Browser {
             "tab-menu" | "group-menu" | "context-close" | "group-new" | "group-add"
             | "group-remove" | "group-rename" | "group-color" | "group-toggle"
             | "group-ungroup" | "group-close" => self.group_command(name, arg, now),
+            "tab-move" | "group-move" | "tab-shift" => self.order_command(name, arg),
             "import" => {
                 if import::is_html(arg).is_none() {
                     return Vec::new();

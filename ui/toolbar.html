@@ -87,6 +87,9 @@ dd{color:var(--muted)}
 .chip .gname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip .gcount{font-weight:400;opacity:.85}
 .chip.collapsed{opacity:.8}
+.tab.dragging,.chip.dragging{position:relative;z-index:4;opacity:.85;box-shadow:0 4px 14px rgba(0,0,0,.35);pointer-events:none}
+body.dragging-tab,body.dragging-tab *{cursor:grabbing!important}
+#dropline{position:fixed;z-index:6;display:none;background:var(--accent);border-radius:2px;pointer-events:none}
 .tab.grouped{border-top:3px solid var(--g)}
 .tab.paired{border-bottom:2px solid var(--accent)}
 #ctx{height:40px;display:flex;align-items:center;gap:6px;padding:0 8px;overflow-x:auto;white-space:nowrap;background:var(--raised);border-top:1px solid var(--line)}
@@ -208,6 +211,8 @@ function el(tag, attributes = {}, text) {
 
 function drawTabs(s) {
   document.body.classList.toggle('vertical', !!s.vertical);
+  // durante o arrasto os elementos não podem ser trocados; o desenho espera o fim
+  if (drag && drag.moving) { deferredTabs = s; return; }
   const key = JSON.stringify([s.tabs, s.active, s.groups, s.split]);
   if (key === drawnTabs) return;
   drawnTabs = key;
@@ -231,13 +236,150 @@ function drawTabs(s) {
     const close = el('button', { class: 'x', 'aria-label': 'Fechar aba', title: 'Fechar (Ctrl+W)' }, '×');
     close.onclick = event => { event.stopPropagation(); send('close', t.id); };
     tab.append(el('span', { class: 'name' }, t.title), close);
-    tab.onclick = () => send('select', t.id);
+    tab.dataset.id = t.id;
+    tab.onmousedown = event => pressTab('tab', t.id, tab, event);
+    tab.onclick = () => { if (!justDragged) send('select', t.id); };
     tab.onauxclick = event => { if (event.button === 1) send('close', t.id); };
     tab.oncontextmenu = event => { event.preventDefault(); send('tab-menu', t.id); };
     nodes.push(tab);
   }
   $('tabs').replaceChildren(...nodes);
 }
+
+// ----- arrastar abas (e grupos) para mudar a ordem -----
+// A barra só calcula "antes de qual aba" e manda ao núcleo ("tab-move" / "group-move"); quem decide
+// o grupo e mantém as abas dos grupos juntas é o núcleo.
+let drag = null;
+let deferredTabs = null;
+let justDragged = false;
+const DRAG_START = 6;
+const dropLine = el('div', { id: 'dropline' });
+document.body.append(dropLine);
+
+const tabGroup = id => { const t = state && state.tabs.find(x => x.id === id); return t ? t.group : 0; };
+const nodeGroup = n => n.dataset.group ? Number(n.dataset.group) : n.dataset.id ? tabGroup(Number(n.dataset.id)) : 0;
+const firstTabOf = (group, skip) => { const t = state.tabs.find(x => x.group === group && x.id !== skip); return t ? t.id : 0; };
+
+function pressTab(kind, id, node, event) {
+  if (event.button !== 0 || event.target.closest('.x') || !state) return;
+  const nodes = [node];
+  if (kind === 'group') {
+    for (const n of $('tabs').children) if (n.dataset.id && tabGroup(Number(n.dataset.id)) === id) nodes.push(n);
+  }
+  drag = { kind, id, nodes, x: event.clientX, y: event.clientY, moving: false, slot: null };
+}
+
+function overStrip(vertical, event) {
+  if (!vertical) return;
+  const box = $('strip').getBoundingClientRect();
+  if (event.clientY < box.top + 28) $('strip').scrollTop -= 14;
+  else if (event.clientY > box.bottom - 28) $('strip').scrollTop += 14;
+}
+
+// Para onde a aba (ou grupo) vai se o botão for solto agora.
+function dropSlot(event) {
+  const vertical = document.body.classList.contains('vertical');
+  const pos = vertical ? event.clientY : event.clientX;
+  const lo = r => vertical ? r.top : r.left;
+  const hi = r => vertical ? r.bottom : r.right;
+  const rect = n => n.getBoundingClientRect();
+  const all = [...$('tabs').children].filter(n => !drag.nodes.includes(n));
+  if (!all.length) return null;
+  const mid = n => (lo(rect(n)) + hi(rect(n))) / 2;
+
+  if (drag.kind === 'group') {
+    // só entre "unidades": uma aba solta ou um grupo inteiro (o rótulo e as abas dele)
+    const units = [];
+    for (const n of all) {
+      const g = nodeGroup(n);
+      const last = units[units.length - 1];
+      if (g && last && last.group === g) last.nodes.push(n);
+      else units.push({ group: g, nodes: [n], first: g ? firstTabOf(g, 0) : Number(n.dataset.id) });
+    }
+    const at = units.find(u => pos < (lo(rect(u.nodes[0])) + hi(rect(u.nodes[u.nodes.length - 1]))) / 2);
+    if (!at) return { before: 0, node: all[all.length - 1], edge: 'after' };
+    return { before: at.first, node: at.nodes[0], edge: 'before' };
+  }
+
+  const k = all.findIndex(n => pos < mid(n));
+  const next = k < 0 ? null : all[k];
+  const prev = (k < 0 ? all[all.length - 1] : all[k - 1]) || null;
+  let before = 0;
+  if (next && next.dataset.group) {
+    // antes do rótulo de um grupo = antes da primeira aba dele (e fora dele)
+    before = firstTabOf(Number(next.dataset.group), drag.id);
+    if (!before) return null;
+  } else if (next) {
+    before = Number(next.dataset.id);
+  }
+  let hint;
+  const prevGroup = prev && prev.dataset.id ? nodeGroup(prev) : 0;
+  if (prev && prev.dataset.group && next && next.dataset.id && nodeGroup(next) === Number(prev.dataset.group)) {
+    hint = Number(prev.dataset.group);                      // logo depois do rótulo: entra no grupo
+  } else if (prevGroup && (!next || nodeGroup(next) !== prevGroup)) {
+    hint = pos >= hi(rect(prev)) ? 0 : prevGroup;           // ponta do grupo: passou do fim = saiu
+  } else if (next && next.dataset.group) {
+    hint = 0;
+  }
+  return { before, hint, node: next || prev, edge: next ? 'before' : 'after' };
+}
+
+function showDropLine(slot) {
+  if (!slot) { dropLine.style.display = 'none'; return; }
+  const vertical = document.body.classList.contains('vertical');
+  const r = slot.node.getBoundingClientRect();
+  const at = slot.edge === 'before' ? (vertical ? r.top : r.left) : (vertical ? r.bottom : r.right);
+  dropLine.style.display = 'block';
+  if (vertical) Object.assign(dropLine.style, { left: r.left + 'px', width: r.width + 'px', top: at - 1 + 'px', height: '3px' });
+  else Object.assign(dropLine.style, { top: r.top + 'px', height: r.height + 'px', left: at - 1 + 'px', width: '3px' });
+}
+
+function endDrag(commit) {
+  const d = drag;
+  drag = null;
+  if (!d) return;
+  dropLine.style.display = 'none';
+  document.body.classList.remove('dragging-tab');
+  for (const n of d.nodes) { n.classList.remove('dragging'); n.style.transform = ''; }
+  if (d.moving) {
+    justDragged = true;
+    setTimeout(() => { justDragged = false; }, 0);
+    if (commit && d.slot) {
+      const parts = [d.kind === 'tab' ? 'tab-move' : 'group-move', d.id, d.slot.before];
+      if (d.slot.hint !== undefined) parts.push(d.slot.hint);
+      send(...parts);
+    }
+  }
+  if (deferredTabs) { const s = deferredTabs; deferredTabs = null; drawTabs(s); }
+}
+
+document.addEventListener('mousemove', event => {
+  if (!drag) return;
+  if (event.buttons !== 1) { endDrag(false); return; }
+  const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+  if (!drag.moving) {
+    if (Math.hypot(dx, dy) < DRAG_START) return;
+    drag.moving = true;
+    for (const n of drag.nodes) n.classList.add('dragging');
+    document.body.classList.add('dragging-tab');
+    // como nos outros navegadores, a aba arrastada vira a aba ativa
+    if (drag.kind === 'tab' && state.active !== drag.id) send('select', drag.id);
+  }
+  const vertical = document.body.classList.contains('vertical');
+  overStrip(vertical, event);
+  for (const n of drag.nodes) n.style.transform = vertical ? `translateY(${dy}px)` : `translateX(${dx}px)`;
+  drag.slot = dropSlot(event);
+  showDropLine(drag.slot);
+});
+document.addEventListener('mouseup', () => endDrag(true));
+window.addEventListener('blur', () => endDrag(false));
+document.addEventListener('keydown', event => {
+  if (drag && drag.moving && event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    endDrag(false);
+  }
+}, true);
 
 function groupChip(g) {
   const chip = el('button', {
@@ -247,7 +389,9 @@ function groupChip(g) {
   });
   chip.append(el('span', { class: 'gname' }, g.name));
   if (g.collapsed) chip.append(el('span', { class: 'gcount' }, '(' + g.count + ')'));
-  chip.onclick = () => send('group-toggle', g.id);
+  chip.dataset.group = g.id;
+  chip.onmousedown = event => pressTab('group', g.id, chip, event);
+  chip.onclick = () => { if (!justDragged) send('group-toggle', g.id); };
   chip.oncontextmenu = event => { event.preventDefault(); send('group-menu', g.id); };
   return chip;
 }

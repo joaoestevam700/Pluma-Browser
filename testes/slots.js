@@ -54,6 +54,26 @@ const PAGE = `<!doctype html><meta charset="utf-8"><title>Flix</title>
   <div id="com-form"><span class="rotulo" id="rot7">Publicidade</span><div id="bloco-form"><form id="f2"><input name="q"><img id="img-form" alt="" width="40" height="40" src="${HOST}/b.svg"></form></div></div>
   <!-- rótulo dentro de um link (cartão de matéria patrocinada que o usuário abre de propósito) -->
   <a id="cartao" href="/materia"><span class="rotulo" id="rot6">Publicidade</span><img id="img-cartao" alt="" width="300" height="100" src="${HOST}/b.svg"></a>
+  <!-- o que sobrava na Zunderflix: o rótulo é TEXTO DO PRÓPRIO contêiner (que tem altura fixa) e o quadro está dentro -->
+  <div id="zz-a" style="height:330px;text-align:center">PUBLICIDADE<div id="zz-a-in"><div>${AD_FRAME('ad-zz-a')}</div></div></div>
+  <!-- rótulo escrito por CSS (::before), contêiner com altura mínima -->
+  <style>#zz-b::before{content:"PUBLICIDADE";display:block;font-size:10px;text-align:center}</style>
+  <div id="zz-b" style="min-height:300px"><div>${AD_FRAME('ad-zz-b')}</div></div>
+  <!-- rótulo irmão, quadro numa caixa de altura fixa, tudo dentro de outra caixa -->
+  <div id="zz-c"><span class="rotulo">Publicidade</span><div id="zz-c-box" style="height:280px"><div>${AD_FRAME('ad-zz-c')}</div></div></div>
+  <!-- só o quadro, mas a caixa que o segura tem altura fixa maior que ele -->
+  <div id="zz-d" style="height:320px;padding-top:20px"><div>${AD_FRAME('ad-zz-d')}</div></div>
+  <!-- rótulo + imagem de banner que não tem tamanho de anúncio, numa caixa de altura fixa dentro de outra -->
+  <div id="zz-i-fora" style="height:300px"><div id="zz-i" style="height:200px"><div class="rotulo">Publicidade</div><div><img id="zz-i-img" alt="" width="300" height="100" src="${HOST}/b.svg"></div></div></div>
+  <!-- caixa enorme que só tem o anúncio: some o anúncio, a caixa grande fica (não é "caixa de anúncio") -->
+  <div id="zz-j" style="min-height:720px"><div>${AD_FRAME('ad-zz-j')}</div></div>
+  <!-- rótulo separado do quadro por uma caixa com texto: o rótulo vai junto, o texto fica -->
+  <div id="zz-k"><div class="rotulo" id="zz-k-rot">Publicidade</div><section id="zz-k-sec"><div>${AD_FRAME('ad-zz-k')}</div><p id="zz-k-texto">${PARAGRAPH}</p></section></div>
+  <!-- ARMADILHAS: a caixa que tem o quadro MAIS outra coisa não pode sumir inteira -->
+  <div id="zz-e"><h3 id="zz-e-titulo">Veja também</h3><div>${AD_FRAME('ad-zz-e')}</div></div>
+  <div id="zz-f"><p id="zz-f-texto">${PARAGRAPH}</p><div>${AD_FRAME('ad-zz-f')}</div></div>
+  <div id="zz-g"><a id="zz-g-link" href="/assine" style="display:block;height:40px">Assine agora</a><div>${AD_FRAME('ad-zz-g')}</div></div>
+  <div id="zz-h"><div>${AD_FRAME('ad-zz-h')}</div><img id="zz-h-img" alt="" width="200" height="60" src="${HOST}/b.svg"></div>
   <!-- o texto do rótulo dentro de formulário/botão não conta -->
   <form><label id="rot5">Anúncio</label><input></form>
 </main>
@@ -101,6 +121,40 @@ const step = text => console.log('ok -', text);
   assert.equal(await gone(page, '#caixa3'), true, 'quadro 728x90 de rede de anúncios');
   assert.equal(await gone(page, '#caixa-borda'), true, 'quadro com a borda padrão (304x254 por fora) também é reconhecido');
   step('quadro com tamanho de banner e dono de fora some, e a caixa vazia em volta também');
+
+  // o caso da Zunderflix: sobravam o rótulo e o espaço em branco do tamanho do anúncio
+  for (const [id, why] of [
+    ['#zz-a', 'o texto "PUBLICIDADE" é do próprio contêiner de altura fixa'],
+    ['#zz-b', 'rótulo escrito por CSS (::before) e altura mínima'],
+    ['#zz-c', 'rótulo irmão + caixa de altura fixa'],
+    ['#zz-d', 'caixa de altura fixa só com o quadro'],
+  ]) assert.equal(await gone(page, id), true, `a caixa inteira some, sem deixar espaço: ${why}`);
+  // não sobra espaço: nada com altura onde estavam
+  const leftover = await page.evaluate(() => ['zz-a', 'zz-b', 'zz-c', 'zz-d'].map(id => document.getElementById(id).getBoundingClientRect().height));
+  assert.deepEqual(leftover, [0, 0, 0, 0]);
+  step('caixa do anúncio com rótulo (texto ou CSS) e altura fixa: some inteira, sem rótulo nem espaço sobrando');
+
+  assert.equal(await gone(page, '#zz-i-fora'), true, 'rótulo + imagem: sobe até a caixa que só tem isso');
+  assert.equal(await gone(page, '#ad-zz-j'), true);
+  assert.equal(await shown(page, '#zz-j'), true, 'caixa enorme (mais da metade da tela) não é escondida inteira');
+  assert.equal(await gone(page, '#ad-zz-k'), true);
+  assert.equal(await gone(page, '#zz-k-rot'), true, 'rótulo que ficou sozinho ao lado do quadro escondido também some');
+  assert.equal(await shown(page, '#zz-k-texto'), true);
+  assert.equal(await shown(page, '#zz-k-sec'), true);
+  step('rótulo com imagem sobe até a caixa certa; caixa enorme fica; rótulo sozinho some; o texto fica');
+
+  // armadilhas: o quadro some, mas o que não é anúncio na mesma caixa fica
+  for (const [id, frame, keep, why] of [
+    ['#zz-e', '#ad-zz-e', '#zz-e-titulo', 'título ao lado'],
+    ['#zz-f', '#ad-zz-f', '#zz-f-texto', 'parágrafo ao lado'],
+    ['#zz-g', '#ad-zz-g', '#zz-g-link', 'link ao lado'],
+    ['#zz-h', '#ad-zz-h', '#zz-h-img', 'imagem ao lado'],
+  ]) {
+    assert.equal(await gone(page, frame), true, `o quadro de anúncio some (${why})`);
+    assert.equal(await shown(page, keep), true, `não podia sumir: ${why}`);
+    assert.equal(await shown(page, id), true, `a caixa com outro conteúdo não some inteira: ${why}`);
+  }
+  step('a caixa que tem o anúncio e também título, texto, link ou imagem não some inteira');
 
   // o que não pode sumir
   for (const [selector, why] of [

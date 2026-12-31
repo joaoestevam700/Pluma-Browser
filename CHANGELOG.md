@@ -1,5 +1,21 @@
 # Histórico de mudanças do Pluma
 
+## 0.4.0 — 30/12/2026
+
+**Novo**
+- **Mover as abas arrastando**, como nos outros navegadores: segure uma aba e arraste; uma linha mostra onde ela vai cair (Esc cancela). Funciona nas abas em cima e nas abas na vertical. Os grupos nunca são cortados: soltar uma aba no meio de um grupo a põe nele; soltar fora a tira dele. Arrastar o nome (a etiqueta colorida) de um grupo leva o grupo inteiro. A aba que você arrasta vira a aba ativa.
+- **Atalhos de teclado das abas**: **Ctrl+Shift+PgUp / PgDn** levam a aba ativa um passo para o lado; **Ctrl+PgUp / PgDn** trocam de aba (como no Chrome).
+- **Ícone novo do programa**: o mesmo logo da página inicial (pena branca no quadrado verde-azulado) na barra de tarefas, na janela e no `pluma.exe`. Se o Windows continuar mostrando o ícone antigo, desafixe e fixe o Pluma de novo na barra de tarefas (o Windows guarda ícones antigos).
+
+**Bloqueador**
+- **Some a caixa inteira do anúncio**, não só o anúncio: antes sobravam o rótulo "PUBLICIDADE" e um espaço em branco do tamanho do anúncio (caso da Zunderflix). Agora o Pluma sobe até a caixa que só existe para segurar o anúncio e esconde ela toda, mesmo quando o rótulo é um texto da própria caixa ou é escrito por CSS e a caixa tem altura fixa. Caixas que também têm título, texto, link ou imagem da página nunca somem inteiras.
+- **"Bloquear elemento" fecha o espaço**: ao clicar num quadro de anúncio sozinho numa caixa, a escolha já começa na caixa (se ela tiver um nome firme) e, em todo caso, o espaço e o rótulo desaparecem na hora.
+
+**Imagem sobre imagem**
+- **Trava do site não vale mais**: a marca "não pode flutuar" é tirada do vídeo o tempo todo, mesmo que o site a recoloque; se o site mentir sobre ela, o Pluma pede ao navegador do mesmo jeito. Se o vídeo ainda não carregou, o Pluma espera um instante e tenta de novo.
+- **Quadros liberados**: o Pluma passa a permitir o modo flutuante em todo quadro (player) que a página criar. Sites que proibiam isso no quadro do player (provável caso do Crunchyroll) agora devem deixar flutuar; se o aviso aparecer, recarregue a página (F5) e tente de novo.
+- **Vídeos com DRM** (Crunchyroll, etc.): o Pluma tira a trava do site e pede o modo flutuante ao próprio navegador, como faz com qualquer vídeo. Ele não copia a imagem nem quebra a proteção do conteúdo (isso não é possível). Se o Windows recusar um vídeo com proteção por hardware, o aviso diz isso e mostra o código do motivo, para eu poder investigar.
+
 ## 0.3.0 — 29/12/2026
 
 **Novo**

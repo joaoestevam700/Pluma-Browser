@@ -529,7 +529,7 @@ const step = text => console.log('ok -', text);
   assert.equal(await ui.locator('#ext-restart').count(), 1, 'avisa que precisa reabrir o Pluma');
   await ui.click('#ext-button');
   await until('painel fechado pelo mesmo botão', () => state.panel === '');
-  assert.equal(await ui.locator('#ext-button.on').count(), 0);
+  await until('botão desmarcado', async () => (await ui.locator('#ext-button.on').count()) === 0);
   await ui.click('#ext-button');
   await until('painel aberto de novo', () => state.panel === 'extensions');
   await ui.click('#extensions');
@@ -642,7 +642,8 @@ const step = text => console.log('ok -', text);
   await until('configurações (atualização)', () => ui.locator('#update-main').count().then(n => n === 1));
   assert.equal(state.autoUpdate, true, 'atualização automática começa ligada');
   assert.equal(await ui.textContent('#update-main'), 'Procurar agora');
-  assert.match(await ui.textContent('.setting:has(#update-main)'), /Você está na versão 0\.3\.0\./);
+  const VERSAO = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim();
+  assert.ok((await ui.textContent('.setting:has(#update-main)')).includes(`Você está na versão ${VERSAO}.`));
   assert.equal(await ui.locator('#auto-update').isChecked(), true);
   await ui.click('#auto-update');
   await until('automática desligada', () => state.autoUpdate === false);
@@ -653,7 +654,7 @@ const step = text => console.log('ok -', text);
   await until('procurando', async () => (await ui.textContent('#update-main')) === 'Procurando…' && (await ui.locator('#update-main').isDisabled()));
   assert.deepEqual(updChecks().at(-1), { t: 'update-check', manual: true });
   // sem versão nova
-  await send('update-checked', 1, '0.3.0', 100);
+  await send('update-checked', 1, VERSAO, 100);
   await until('já é a mais recente', () => ui.locator('.setting small', { hasText: 'já está na versão mais recente' }).count().then(n => n === 1));
   assert.equal(state.context.kind, '', 'sem versão nova a faixa não aparece');
   // erro (repositório privado)
@@ -691,7 +692,7 @@ const step = text => console.log('ok -', text);
   await screenshot('atualizacao-configuracoes');
   await until('falha na troca explicada', async () => (await ui.textContent('#update-main')) === 'Atualizar agora' && (await ui.locator('.setting small', { hasText: 'Não consegui trocar o programa' }).count()) === 1);
   await ui.click('#update-news');
-  await until('histórico de mudanças aberto', async () => (await page().textContent('body')).includes('0.3.0'));
+  await until('histórico de mudanças aberto', async () => (await page().textContent('body')).includes(VERSAO));
   await ui.keyboard.press('Escape');
   await until('painel fechado de novo', () => state.panel === '');
   // procura automática: só quando a opção está ligada e já passou o tempo
@@ -967,6 +968,154 @@ const step = text => console.log('ok -', text);
   await until('abas restantes', () => groupTabs().count().then(n => n === 2));
   step('fechar uma das metades desfaz a tela dividida');
 
+  // ----- arrastar abas para mudar a ordem -----
+  {
+  while (state.tabs.length < 5) await send('cmd', 'new');
+  await until('cinco abas', () => groupTabs().count().then(n => n === 5));
+  const ordered = () => state.tabs.map(t => t.id);
+  const [a, b, c, d, e] = ordered();
+  // espera a barra desenhar o mesmo que o núcleo disse (ela redesenha depois de cada resposta)
+  const synced = () => until('barra em dia', async () => {
+    const shown = await ui.evaluate(() => ({
+      ids: [...document.querySelectorAll('#tabs > .tab')].map(x => Number(x.dataset.id)),
+      active: Number((document.querySelector('#tabs > .tab.active') || {}).dataset?.id),
+      groups: [...document.querySelectorAll('#tabs > .chip')].length,
+      busy: document.body.classList.contains('dragging-tab'),
+    }));
+    const hiddenByGroup = new Set(state.tabs.filter(t => (state.groups.find(g => g.id === t.group) || {}).collapsed).map(t => t.id));
+    return !shown.busy && shown.groups === state.groups.length && shown.active === state.active &&
+      shown.ids.join() === state.tabs.map(t => t.id).filter(id => !hiddenByGroup.has(id)).join();
+  });
+  const tabBox = async i => { await synced(); return groupTabs().nth(i).boundingBox(); };
+  // segura a aba `from`, leva até `x` (ou ao meio da aba `to`) e solta; `hold` deixa soltar depois
+  const drag = async (from, target, { release = true, vertical = false } = {}) => {
+    const f = await tabBox(from);
+    const sx = f.x + f.width / 2 - 10, sy = f.y + f.height / 2;
+    await ui.mouse.move(sx, sy);
+    await ui.mouse.down();
+    await ui.mouse.move(sx + (vertical ? 0 : 12), sy + (vertical ? 12 : 0), { steps: 3 });
+    await ui.mouse.move(target.x, target.y, { steps: 10 });
+    if (release) await ui.mouse.up();
+  };
+  const before = async i => { const t = await tabBox(i); return { x: t.x + 6, y: t.y + t.height / 2 }; };
+  const after = async i => { const t = await tabBox(i); return { x: t.x + t.width - 6, y: t.y + t.height / 2 }; };
+
+  // a primeira aba vai para antes da quarta
+  await drag(0, await before(3), { release: false });
+  assert.equal(await ui.locator('#dropline').isVisible(), true, 'a linha mostra onde a aba vai cair');
+  await new Promise(r => setTimeout(r, 200));   // dá tempo de a resposta do "select" chegar no meio do arrasto
+  assert.equal(await ui.locator('.tab.dragging').count(), 1, 'a aba arrastada não é trocada no meio do arrasto');
+  assert.match(await ui.locator('.tab.dragging').getAttribute('style'), /translateX/, 'e acompanha o mouse');
+  if (shots) await ui.screenshot({ path: path.join(shots, '9-arrastando.png') });
+  assert.equal(await ui.evaluate(() => document.body.classList.contains('dragging-tab')), true);
+  await ui.mouse.up();
+  await until('ordem 1', () => ordered().join() === [b, c, a, d, e].join());
+  assert.equal(await ui.locator('#dropline').isVisible(), false);
+  assert.equal(state.active, a, 'a aba arrastada vira a ativa');
+  await until('barra na nova ordem', async () => (await ui.locator('.tab').evaluateAll(n => n.map(x => Number(x.dataset.id)))).join() === [b, c, a, d, e].join());
+  assert.equal(await ui.locator('.tab').count(), 5);
+
+  // a última vai para o começo; a primeira vai para o fim (soltando à direita da última aba)
+  await drag(4, await before(0));
+  await until('ordem 2', () => ordered().join() === [e, b, c, a, d].join());
+  await drag(0, await after(4));
+  await until('ordem 3', () => ordered().join() === [b, c, a, d, e].join());
+
+  // um clique sem arrastar só seleciona; arrastar menos de 6 px também
+  await groupTabs().nth(1).click();
+  await until('clique seleciona', () => state.active === c);
+  const small = await tabBox(2);
+  await ui.mouse.move(small.x + 60, small.y + 16);
+  await ui.mouse.down();
+  await ui.mouse.move(small.x + 63, small.y + 16, { steps: 2 });
+  await ui.mouse.up();
+  await until('clique curto seleciona', () => state.active === a);
+  assert.equal(ordered().join(), [b, c, a, d, e].join(), 'movimento curto não troca de lugar');
+
+  // Esc no meio do arrasto cancela
+  await drag(0, await after(3), { release: false });
+  await ui.keyboard.press('Escape');
+  await ui.mouse.up();
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(ordered().join(), [b, c, a, d, e].join(), 'Esc cancela');
+  assert.equal(await ui.locator('#dropline').isVisible(), false);
+  assert.equal(await ui.locator('.dragging').count(), 0);
+  // soltar na mesma posição não muda nada
+  await drag(1, await before(1));
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(ordered().join(), [b, c, a, d, e].join());
+  // o botão fechar da aba não começa arrasto
+  await synced();
+  const x = await groupTabs().nth(4).locator('.x').boundingBox();
+  await ui.mouse.move(x.x + 5, x.y + 5);
+  await ui.mouse.down();
+  await ui.mouse.move(x.x - 150, x.y + 5, { steps: 6 });
+  await ui.mouse.up();
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(ordered().join(), [b, c, a, d, e].join(), 'arrastar pelo X não move');
+  step('arrastar abas: muda a ordem, a aba vira ativa, clique curto seleciona, Esc cancela, o X não arrasta');
+
+  // grupos: entrar no meio, sair pelo fim, arrastar o grupo inteiro
+  await send('cmd', 'group-new', b);
+  await send('cmd', 'group-add', c, state.groups[0].id);
+  await until('grupo com duas abas', () => state.groups.length === 1 && ui.locator('.tab.grouped').count().then(n => n === 2));
+  await send('cmd', 'context-close');
+  const gid = state.groups[0].id;
+  assert.equal(ordered().join(), [b, c, a, d, e].join());
+  // a aba `e` solta entre as duas abas do grupo: entra nele
+  const nodesNow = () => ui.locator('#tabs > *').evaluateAll(n => n.map(x => x.dataset.group ? 'chip' + x.dataset.group : x.dataset.id));
+  assert.deepEqual(await nodesNow(), ['chip' + gid, String(b), String(c), String(a), String(d), String(e)]);
+  const gbox = async i => { await synced(); return ui.locator('#tabs > *').nth(i).boundingBox(); };
+  const cTab = await gbox(2);   // aba c, segunda do grupo
+  await drag(4, { x: cTab.x + 6, y: cTab.y + cTab.height / 2 });
+  await until('e entrou no grupo', () => state.tabs.find(t => t.id === e).group === gid);
+  assert.deepEqual(ordered(), [b, e, c, a, d]);
+  // a aba `e` arrastada para depois da última aba solta: sai do grupo
+  let last = await gbox(5);
+  await drag(1, { x: last.x + last.width - 4, y: last.y + last.height / 2 });
+  await until('e saiu do grupo', () => state.tabs.find(t => t.id === e).group === 0);
+  assert.deepEqual(ordered(), [b, c, a, d, e]);
+  // a aba `a` solta logo depois do chip entra no grupo pelo começo
+  const bTab = await gbox(1);
+  await drag(2, { x: bTab.x + 4, y: bTab.y + bTab.height / 2 });
+  await until('a entrou no começo do grupo', () => state.tabs.find(t => t.id === a).group === gid);
+  assert.deepEqual(ordered(), [a, b, c, d, e]);
+  // soltar antes do chip deixa a aba fora do grupo
+  await synced();
+  const chipNow = await ui.locator('.chip').boundingBox();
+  await drag(0, { x: chipNow.x + 3, y: chipNow.y + chipNow.height / 2 });
+  await until('a saiu pelo começo', () => state.tabs.find(t => t.id === a).group === 0);
+  assert.deepEqual(ordered(), [a, b, c, d, e]);
+  assert.equal(state.tabs.find(t => t.id === b).group, gid);
+  // arrastar o grupo inteiro (pelo chip) para o fim
+  await synced();
+  const chipDrag = await ui.locator('.chip').boundingBox();
+  const lastTab = await gbox(5);
+  await ui.mouse.move(chipDrag.x + chipDrag.width / 2, chipDrag.y + chipDrag.height / 2);
+  await ui.mouse.down();
+  await ui.mouse.move(chipDrag.x + chipDrag.width / 2 + 14, chipDrag.y + chipDrag.height / 2, { steps: 3 });
+  await ui.mouse.move(lastTab.x + lastTab.width - 4, lastTab.y + lastTab.height / 2, { steps: 10 });
+  await ui.mouse.up();
+  await until('grupo foi para o fim', () => ordered().join() === [a, d, e, b, c].join());
+  assert.equal(state.groups.length, 1);
+  await new Promise(r => setTimeout(r, 100));
+  assert.equal(state.groups[0].collapsed, false, 'arrastar o chip não recolhe o grupo');
+  // clique no chip continua recolhendo
+  await ui.click('.chip');
+  await until('chip recolhe de novo', () => state.groups[0].collapsed === true);
+  await ui.click('.chip');
+  await until('chip abre de novo', () => state.groups[0].collapsed === false);
+  // atalhos de teclado: levar a aba ativa um passo para o lado
+  await send('cmd', 'select', d);
+  await send('cmd', 'tab-shift', '-1');
+  assert.deepEqual(ordered(), [d, a, e, b, c]);
+  await send('cmd', 'tab-shift', '1');
+  assert.deepEqual(ordered(), [a, d, e, b, c]);
+  await send('cmd', 'group-ungroup', gid);
+  await until('sem grupos', () => state.groups.length === 0);
+  step('arrastar abas e grupos: entrar, sair, começo do grupo, grupo inteiro, chip ainda recolhe, atalho de teclado');
+  }
+
   // abas na vertical: ligar nas configurações
   await ui.click('#settings');
   await until('configurações para abas', () => ui.locator('#vertical').count().then(n => n === 1));
@@ -1003,6 +1152,27 @@ const step = text => console.log('ok -', text);
   await send('cmd', 'group-ungroup', state.groups[0].id);
   await until('sem grupo', () => state.groups.length === 0);
 
+  // arrastar na coluna vertical (a posição que importa é a altura)
+  {
+  const vOrder = () => state.tabs.map(t => t.id);
+  const [v1, v2, v3] = vOrder();
+  {
+    const f = await ui.locator('.tab').nth(0).boundingBox();
+    const t = await ui.locator('.tab').nth(2).boundingBox();
+    await ui.mouse.move(f.x + 90, f.y + f.height / 2);
+    await ui.mouse.down();
+    await ui.mouse.move(f.x + 90, f.y + f.height / 2 + 12, { steps: 3 });
+    await ui.mouse.move(t.x + 90, t.y + t.height - 4, { steps: 10 });
+    const line = await ui.locator('#dropline').boundingBox();
+    assert.ok(line.width > 100 && line.height <= 4, 'na coluna a linha é horizontal');
+    await ui.mouse.up();
+  }
+  await until('arrastar na vertical', () => vOrder().slice(0, 3).join() === [v2, v3, v1].join());
+  await send('cmd', 'tab-move', v1, v2);
+  await until('volta ao começo', () => vOrder().slice(0, 3).join() === [v1, v2, v3].join());
+  step('arrastar abas na coluna vertical');
+  }
+
   // desligar volta ao jeito de antes
   await ui.click('#settings');
   await until('configurações de novo', () => ui.locator('#vertical').count().then(n => n === 1));
@@ -1018,5 +1188,5 @@ const step = text => console.log('ok -', text);
   assert.deepEqual(errors, []);
   console.log(`\nTUDO CERTO. Pedidos bloqueados: ${log.blocked.length}; liberados: ${log.allowed.length}.`);
 })()
-  .catch(error => { console.error('FALHOU:', error.message, errors); process.exitCode = 1; })
+  .catch(error => { console.error('FALHOU:', process.env.PLUMA_DEBUG ? error.stack : error.message, errors); process.exitCode = 1; })
   .finally(async () => { await browser?.close(); sim.kill(); fs.rmSync(dataDir, { recursive: true, force: true }); });

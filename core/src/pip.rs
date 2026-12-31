@@ -189,18 +189,39 @@ pub fn fallback_script(token: &str, item: &Item) -> String {
 /// O motivo de falha pede o plano B (botão sobre o vídeo)? É o caso quando o clique do navegador
 /// não chegou ao vídeo ou o Chromium não o contou como clique do usuário.
 pub fn needs_fallback(why: &str) -> bool {
-    matches!(why, "NotAllowedError" | "timeout" | "hidden")
+    // "drm" na frente (vídeo protegido) não muda o remédio: o clique de verdade ainda pode resolver
+    let base = why.strip_prefix("drm").filter(|rest| !rest.is_empty()).unwrap_or(why);
+    matches!(base, "NotAllowedError" | "timeout" | "hidden")
 }
 
-/// Aviso para a pessoa quando não deu certo.
-pub fn failure_note(why: &str) -> &'static str {
-    match why {
-        "missing" => "Esse vídeo saiu da página. Aperte o botão de novo.",
-        "protected" => "Esse vídeo é protegido (DRM) e o site travou o modo flutuante: o Pluma não tem como contornar.",
+/// Aviso para a pessoa quando não deu certo. O motivo técnico (se houver) vai entre parênteses, para
+/// quem for investigar. Os motivos vêm da página: só letras e números, e aqui nada é executado.
+pub fn failure_note(why: &str) -> String {
+    // "drm" na frente = o vídeo é protegido (DRM)
+    let (drm, base) = match why.strip_prefix("drm") {
+        Some(rest) if !rest.is_empty() => (true, rest),
+        _ => (false, why),
+    };
+    let code = if base.is_empty() { String::new() } else { format!(" (código: {why})") };
+    match base {
+        "missing" => "Esse vídeo saiu da página. Aperte o botão de novo.".to_string(),
+        "protected" => "Esse vídeo é protegido (DRM): o navegador recusou deixá-lo flutuar e uma cópia dele não é possível, \
+                        porque a proteção impede."
+            .to_string(),
+        "policy" => format!(
+            "O site proibiu o modo flutuante neste player (é uma regra do quadro onde ele fica). O Pluma agora libera \
+             esse recurso nos quadros assim que a página carrega: recarregue a página (F5) e tente de novo. Se \
+             continuar, a proibição vem do próprio site e não dá para desfazer.{code}"
+        ),
+        "unsupported" | "NotSupportedError" | "InvalidStateError" | "SecurityError" | "NotAllowedError" if drm => format!(
+            "Esse vídeo é protegido (DRM). O Pluma tirou a trava do site e pediu o modo flutuante ao navegador, mas o \
+             Windows recusou: vídeos com proteção por hardware às vezes não podem flutuar, e copiar a imagem de um \
+             vídeo protegido não é possível.{code}"
+        ),
         "unsupported" | "NotSupportedError" | "InvalidStateError" | "SecurityError" => {
-            "Esse vídeo não aceita ficar flutuando (o site ou o formato não permite)."
+            format!("Esse vídeo não aceita ficar flutuando (o site ou o formato não permite).{code}")
         }
-        _ => "Não consegui fazer o vídeo flutuar.",
+        _ => format!("Não consegui fazer o vídeo flutuar.{code}"),
     }
 }
 
@@ -311,10 +332,10 @@ mod tests {
 
     #[test]
     fn failures_that_deserve_the_button_over_the_video() {
-        for why in ["NotAllowedError", "timeout", "hidden"] {
+        for why in ["NotAllowedError", "timeout", "hidden", "drmNotAllowedError"] {
             assert!(needs_fallback(why), "{why}");
         }
-        for why in ["missing", "unsupported", "InvalidStateError", "protected", ""] {
+        for why in ["missing", "unsupported", "InvalidStateError", "protected", "policy", "drmInvalidStateError", ""] {
             assert!(!needs_fallback(why), "{why}");
             assert!(!failure_note(why).is_empty());
         }
@@ -324,5 +345,24 @@ mod tests {
     fn a_protected_video_gets_an_honest_note() {
         assert!(failure_note("protected").contains("DRM"));
         assert_ne!(failure_note("protected"), failure_note("unsupported"));
+    }
+
+    #[test]
+    fn notes_say_the_real_reason() {
+        // vídeo protegido recusado pelo motor: diz que tentou, o código técnico aparece
+        let drm = failure_note("drmInvalidStateError");
+        assert!(drm.contains("DRM") && drm.contains("tirou a trava") && drm.contains("drmInvalidStateError"), "{drm}");
+        // proibição do quadro: manda recarregar
+        let policy = failure_note("policy");
+        assert!(policy.contains("F5") && policy.contains("quadro"), "{policy}");
+        // motivo desconhecido: o código aparece, para investigar
+        assert!(failure_note("Estranho").contains("Estranho"));
+        // sem motivo nenhum: aviso curto, sem "código:"
+        assert!(!failure_note("").contains("código"));
+        // um site que manda texto esquisito como motivo só consegue letras e números (a conferência é do parse)
+        let (_, Message::Done { why, .. }) = parse("pluma-pip\tt\tdone\t{\"ok\":false,\"why\":\"<b>x</b>; drop\"}").unwrap() else {
+            panic!("não é um fim");
+        };
+        assert_eq!(why, "bxbdrop");
     }
 }

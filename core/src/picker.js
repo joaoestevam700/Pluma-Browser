@@ -174,6 +174,67 @@
     return tail && tail.length <= 400 && unique(tail, el) ? tail : '';
   }
 
+  // ----- caixa que só serve para segurar o item (o rótulo "Publicidade" e o espaço dele) -----
+  // Mesma ideia do slots.js: sobe enquanto a caixa de fora não tiver nada além do item e do
+  // rótulo "Publicidade". Assim, ao bloquear um quadro de anúncio, não sobra o espaço em branco.
+  var LABEL = /^[\s\-–—•·:|*()\[\]]*(publicidade|publicidad|publicite|anuncio|anuncios|anuncio publicitario|propaganda|advertisement|sponsored|patrocinado|conteudo patrocinado|werbung|anzeige|pubblicita)[\s\-–—•·:|*()\[\]]*$/;
+  var CONTENT =
+    'a[href],iframe,img,canvas,video,audio,svg,picture,embed,object,input,button,select,textarea,form,nav,h1,h2,h3,h4,h5,h6,ul,ol,table,[role=button],[role=link]';
+  function plain(s) {
+    return String(s || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  function otherContent(parent, inner) {
+    var list = parent.querySelectorAll(CONTENT);
+    for (var i = 0; i < list.length; i++) {
+      var n = list[i];
+      if (n === inner || inner.contains(n)) continue;
+      var r = n.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.width <= 24 && r.height <= 24 && !n.matches('input,button,select,textarea')) continue;
+      return true;
+    }
+    var walker = doc.createTreeWalker(parent, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (t) {
+        if (inner.contains(t)) return NodeFilter.FILTER_REJECT;
+        var pe = t.parentElement;
+        if (!pe || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(pe.nodeName)) return NodeFilter.FILTER_REJECT;
+        if (pe.getClientRects().length === 0) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    var text = '';
+    var t;
+    while ((t = walker.nextNode())) {
+      text += ' ' + t.nodeValue;
+      if (text.length > 400) return true;
+    }
+    text = plain(text);
+    return text !== '' && !LABEL.test(text);
+  }
+  // o item e, de baixo para cima, cada caixa de fora que só tem ele (e o rótulo)
+  function wrapperChain(el) {
+    var chain = [el];
+    var start = el.getBoundingClientRect();
+    var node = el;
+    for (var hops = 0; hops < 5; hops++) {
+      var parent = node.parentElement;
+      if (!parent || whole(parent)) break;
+      if (parent.matches('main,article,form,nav,[role=main],[role=navigation]')) break;
+      if (otherContent(parent, node)) break;
+      var r = parent.getBoundingClientRect();
+      if (r.height > start.height + 260 || r.width * r.height > Math.max(1, window.innerWidth * window.innerHeight) * 0.5) break;
+      chain.push(parent);
+      node = parent;
+    }
+    return chain;
+  }
+  var MEDIA = 'iframe,ins,img,canvas,embed,object,svg,picture';
+
   // ----- estado -----
   var current = null; // elemento escolhido
   var selector = '';
@@ -217,6 +278,26 @@
     current = el;
     selector = selectorFor(el);
     refresh();
+  }
+  // Se o item é um quadro/imagem que está sozinho numa caixa (com ou sem rótulo "Publicidade"),
+  // a escolha já começa na caixa mais alta que tenha uma regra firme (id ou classe de verdade;
+  // nunca só a posição, que valeria para outras páginas do site). "Menor" volta ao item.
+  function wrapUp() {
+    if (!current || !current.matches(MEDIA)) return;
+    var chain;
+    try {
+      chain = wrapperChain(current);
+    } catch (e) {
+      return;
+    }
+    for (var i = chain.length - 1; i > 0; i--) {
+      var sel = selectorFor(chain[i]);
+      if (sel && sel.indexOf(':nth-of-type') === -1) {
+        earlier = chain.slice(0, i);
+        choose(chain[i]);
+        return;
+      }
+    }
   }
   function under(x, y) {
     var list = [];
@@ -262,6 +343,7 @@
       below = under(x, y);
       earlier = [];
       choose(below[0]);
+      wrapUp();
     } else if ((e.type === 'mousemove' || e.type === 'pointermove') && !current) {
       var hit = under(x, y)[0];
       if (hit !== last) {
@@ -296,6 +378,14 @@
       } catch (e2) {}
     }
   }
+  // Nesta visita, esconde também a caixa que só tinha o item (o espaço em branco e o rótulo).
+  // A regra guardada é só a do item; nas próximas visitas quem fecha o espaço é o slots.js.
+  function collapseNow(chain) {
+    try {
+      var top = chain && chain[chain.length - 1];
+      if (top && top !== current) top.style.setProperty('display', 'none', 'important');
+    } catch (e) {}
+  }
   function send(sel) {
     var m = 'pluma-pick\t' + token + '\t' + sel;
     try {
@@ -317,7 +407,12 @@
   function block() {
     if (finished || !selector) return;
     finished = true;
+    var chain = null;
+    try {
+      chain = wrapperChain(current); // antes de esconder: depois o item não tem mais tamanho
+    } catch (e) {}
     hide(selector);
+    collapseNow(chain);
     send(selector);
     box.style.display = 'none';
     bigger.disabled = smaller.disabled = go.disabled = cancel.disabled = true;

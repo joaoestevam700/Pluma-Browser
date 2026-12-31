@@ -135,7 +135,7 @@ impl Browser {
     /// Plano B: mostra o botão sobre o vídeo.
     fn pip_fallback(&mut self) -> Vec<Effect> {
         let Some(item) = self.pip.chosen.clone() else {
-            return self.pip_fail(pip::failure_note(""));
+            return self.pip_fail(&pip::failure_note(""));
         };
         let script = pip::fallback_script(&self.pip.token, &item);
         let id = self.pip.tab;
@@ -166,11 +166,11 @@ impl Browser {
             (Message::Scan { items, blocked }, Phase::Scanning) => {
                 if items.is_empty() {
                     let note = if blocked > 0 {
-                        "Os vídeos desta página não permitem ficar flutuando."
+                        pip::failure_note("policy")
                     } else {
-                        "Não achei nenhum vídeo nesta página."
+                        "Não achei nenhum vídeo nesta página.".to_string()
                     };
-                    return self.pip_fail(note);
+                    return self.pip_fail(&note);
                 }
                 // um só vídeo tocando (ou um só vídeo) é o que a pessoa quer: vai direto
                 let mut playing = items.iter().filter(|i| i.playing);
@@ -201,7 +201,7 @@ impl Browser {
             (Message::Done { why, .. }, Phase::Arming) if pip::needs_fallback(&why) => self.pip_fallback(),
             // o botão do plano B só some sozinho depois de um tempo: sem aviso nenhum
             (Message::Done { why, .. }, Phase::Fallback) if why == "timeout" => self.pip_close(),
-            (Message::Done { why, .. }, Phase::Arming | Phase::Fallback) => self.pip_fail(pip::failure_note(&why)),
+            (Message::Done { why, .. }, Phase::Arming | Phase::Fallback) => self.pip_fail(&pip::failure_note(&why)),
             _ => Vec::new(),
         }
     }
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn no_videos_and_forbidden_videos_say_so() {
-        for (off, expected) in [(0, "Não achei nenhum vídeo"), (2, "não permitem")] {
+        for (off, expected) in [(0, "Não achei nenhum vídeo"), (2, "proibiu o modo flutuante")] {
             let mut b = page();
             b.command("pip", 1);
             let (id, token) = (b.active, b.pip.token.clone());

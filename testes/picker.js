@@ -343,6 +343,85 @@ const PAGE = `<!doctype html><html><head><style>
     await third.close();
   }
 
+  // 14. bloquear um quadro de anúncio não deixa para trás o rótulo "Publicidade" nem o espaço
+  {
+    const AD = 'https://ads.redepublicitaria.net';
+    const open14 = async html => {
+      const page = await browser.newPage({ viewport: { width: 800, height: 700 } });
+      await page.route('**/*', route => route.request().url().startsWith(AD)
+        ? route.fulfill({ contentType: 'text/html', body: '<p>anuncio</p>' })
+        : route.fulfill({ contentType: 'text/html', body: html }));
+      await page.goto('https://flix.exemplo.com/p');
+      await page.evaluate(() => {
+        window.sent = [];
+        Object.defineProperty(window, 'ipc', { value: { postMessage: m => window.sent.push(m) } });
+      });
+      return page;
+    };
+    const frame = id => `<iframe id="${id}" src="${AD}/slot?x=${id}" width="300" height="250" style="border:0;display:block;margin:0 auto"></iframe>`;
+    const HEAD = '<style>body{margin:0;font:14px sans-serif}.topo{height:30px}</style><div class="topo">topo</div>';
+    const space = (page, sel) => page.evaluate(s => document.querySelector(s).getClientRects().length, sel);
+    const sent = async page => (await page.evaluate(() => window.sent)).map(m => m.split('\t')[2]);
+
+    // caixa com classe de verdade: a escolha já começa nela; "Menor" volta ao quadro
+    const named = await open14(HEAD + `<div class="caixa-anuncio" style="height:300px"><span>Publicidade</span><div>${frame('f1')}</div></div><p id="depois">texto de depois</p>`);
+    await named.evaluate(script('t14a', false));
+    await click(named, 400, 150);
+    await named.keyboard.press('Enter');
+    const chosen = (await sent(named))[0];
+    assert.ok(chosen.startsWith('.caixa-anuncio') || chosen.includes('caixa-anuncio'), 'a regra é da caixa inteira: ' + chosen);
+    assert.equal(await space(named, '.caixa-anuncio'), 0, 'caixa, rótulo e espaço somem');
+    assert.equal(await space(named, '#depois'), 1, 'o texto de depois fica');
+    await named.close();
+
+    // com "Menor" a regra volta a ser só do quadro (a sombra é aberta só para o teste poder clicar)
+    const smaller = await open14(HEAD + `<div class="caixa-anuncio" style="height:300px"><span>Publicidade</span><div>${frame('f2')}</div></div><p id="depois">texto de depois</p>`);
+    await smaller.evaluate(() => {
+      const real = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function (o) { return real.call(this, { ...o, mode: 'open' }); };
+    });
+    await smaller.evaluate(script('t14b', false));
+    await click(smaller, 400, 150);
+    const pick = name => smaller.getByRole('button', { name, exact: true });
+    assert.equal(await pick('Menor').isDisabled(), false, 'dá para voltar ao quadro');
+    await pick('Menor').click(); // a caixa de dentro
+    await pick('Menor').click(); // o quadro
+    await pick('Bloquear').click();
+    assert.equal((await sent(smaller))[0], 'iframe[src*="redepublicitaria.net"]', 'Menor volta ao quadro');
+    await smaller.waitForTimeout(2100);
+    await smaller.close();
+
+    // id sorteado: a regra continua sendo a do quadro (nada de posição), mas nesta visita a caixa fecha
+    const random = await open14(HEAD + `<div id="yfzuum" style="height:300px">PUBLICIDADE<div>${frame('f3')}</div></div><p id="depois">texto de depois</p>`);
+    await random.evaluate(script('t14c', false));
+    await click(random, 400, 150);
+    await random.keyboard.press('Enter');
+    const rule = (await sent(random))[0];
+    assert.equal(rule, 'iframe[src*="redepublicitaria.net"]', rule);
+    assert.equal(await space(random, '#yfzuum'), 0, 'o espaço e o rótulo fecham nesta visita');
+    assert.equal(await space(random, '#depois'), 1);
+    await random.close();
+
+    // imagem dentro de um parágrafo com texto: nada de subir
+    const text = await open14(HEAD + `<p id="par" style="height:60px">Um texto bem comprido que fica ao lado da imagem e não é rótulo de nada, só conteúdo da página. <img id="foto" alt="" width="100" height="40" style="vertical-align:top" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></p>`);
+    await text.evaluate(script('t14d', false));
+    await click(text, 700, 20 + 30 + 10);
+    await text.keyboard.press('Enter');
+    const alone = (await sent(text))[0];
+    assert.ok(!alone.startsWith('p'), 'a regra não sobe para o parágrafo: ' + alone);
+    assert.equal(await space(text, '#par'), 1, 'o parágrafo fica');
+    await text.close();
+
+    // um quadro numa caixa grande demais (mais que a tela) não faz a caixa sumir
+    const huge = await open14(HEAD + `<div class="mural" style="height:900px"><div>${frame('f5')}</div></div><p id="depois">texto de depois</p>`);
+    await huge.evaluate(script('t14e', false));
+    await click(huge, 400, 150);
+    await huge.keyboard.press('Enter');
+    assert.equal(await space(huge, '.mural'), 1, 'caixa enorme continua');
+    assert.equal(await space(huge, '#f5'), 0);
+    await huge.close();
+  }
+
   await browser.close();
   console.log('TUDO CERTO (picker)');
 })().catch(e => {
