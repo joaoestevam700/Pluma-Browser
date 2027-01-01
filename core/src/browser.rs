@@ -141,6 +141,9 @@ pub enum Effect {
     Reload(Id),
     FocusAddress,
     FocusPage(Id),
+    /// Abrir as ferramentas do desenvolvedor (inspecionar, console e a barra de aparelhos que
+    /// simula celular) da página desta aba.
+    DevTools(Id),
     /// Script para rodar na barra.
     UiScript(String),
     /// Esconder anúncios na página.
@@ -1319,6 +1322,7 @@ impl Browser {
             "pip" => self.pip_toggle(),
             "reader" => self.reader_toggle(),
             "print" => self.print_page(),
+            "devtools" => self.devtools(),
             "pip-pick" => self.pip_pick(arg),
             "update-check" => self.update_check_now(),
             "update-now" => self.update_download(),
@@ -2947,6 +2951,34 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_area_is_one_rule_with_all_its_items_and_undoes_in_one_step() {
+        let mut b = started();
+        let id = b.active;
+        // vários itens (cada um com o seu seletor) chegam numa regra só, separados por vírgula
+        let area = "#topo, div.lateral > a:nth-of-type(2), iframe[src*=\"anuncios.net\"], p.promo";
+        let token = start_picking(&mut b, "https://filmes.example/ver");
+        assert!(b.page_message(id, &format!("pluma-pick\t{token}\t{area}")).contains(&Effect::Render));
+        assert_eq!(b.store.my_filters, vec![format!("filmes.example##{area}")]);
+        let css = b.shield.borrow().cosmetic_script("https://filmes.example/outra").unwrap();
+        // (o script leva o CSS como texto JSON: o ">" e as aspas aparecem com escape)
+        for part in ["#topo", "div.lateral", "a:nth-of-type(2)", "anuncios.net", "p.promo{display:none!important}"] {
+            assert!(css.contains(part), "{part} em {css}");
+        }
+        // uma área grande ainda cabe (até 1000 letras), uma maior que isso é jogada fora
+        let many = (0..30).map(|i| format!("div.caixa-{i} > span")).collect::<Vec<_>>().join(", ");
+        assert!(many.len() > 400 && many.len() <= picker::MAX_SELECTOR);
+        let token = start_picking(&mut b, "https://filmes.example/ver");
+        b.page_message(id, &format!("pluma-pick\t{token}\t{many}"));
+        assert_eq!(b.store.my_filters.len(), 2);
+        // desfazer tira a área inteira de uma vez
+        b.command("my-filters-undo", 9);
+        assert_eq!(b.store.my_filters, vec![format!("filmes.example##{area}")]);
+        let fx = b.command("my-filters-undo", 10);
+        assert!(b.store.my_filters.is_empty());
+        assert!(fx.contains(&Effect::ReloadEngine), "o bloqueador é refeito sem a regra");
+    }
+
+    #[test]
     fn element_rules_survive_a_restart_and_bad_lines_are_dropped() {
         let dir = std::env::temp_dir().join(format!("pluma-regras-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3047,7 +3079,7 @@ mod tests {
         }
         // mensagem enorme é jogada fora sem nem olhar (e não encerra o que está em andamento)
         let token = start_picking(&mut b, "https://exemplo.com/");
-        let huge = format!("pluma-pick\t{token}\t{}", "x".repeat(500));
+        let huge = format!("pluma-pick\t{token}\t{}", "x".repeat(1100));
         assert!(b.page_message(id, &huge).is_empty());
         assert!(b.picking.is_some() && b.store.my_filters.is_empty());
     }

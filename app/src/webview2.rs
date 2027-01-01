@@ -749,6 +749,14 @@ pub fn attach_permissions(view: &WebView, block_notifications: Rc<Cell<bool>>) -
     }
 }
 
+/// Abre as ferramentas do desenvolvedor do Edge para esta página: inspecionar elementos, console,
+/// rede e, lá dentro, a barra de aparelhos (Ctrl+Shift+M) que simula celular e tablet.
+pub fn open_devtools(view: &WebView) {
+    unsafe {
+        let _ = view.webview().OpenDevToolsWindow();
+    }
+}
+
 /// Liga o salvamento de senhas e o preenchimento de formulários.
 pub fn enable_autofill(view: &WebView) -> Result<()> {
     unsafe {

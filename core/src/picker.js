@@ -1,5 +1,5 @@
-// "Bloquear elemento": o usuário clica no que quer esconder e o Pluma guarda uma regra.
-// Roda dentro da página, só quando o usuário aperta o botão. Os dois valores da última
+// "Bloquear elemento": o usuário clica no que quer esconder (ou segura e arrasta para pegar uma
+// área inteira) e o Pluma guarda uma regra. Roda dentro da página, só quando o usuário aperta o botão. Os dois valores da última
 // linha (a senha da conversa e se a aba é anônima) são trocados pelo Pluma antes de o
 // script ser injetado.
 (function (token, priv) {
@@ -22,6 +22,8 @@
     '.cover{position:fixed;inset:0;cursor:crosshair;background:transparent}' +
     '.box{position:fixed;border:2px solid #e5484d;background:rgba(229,72,77,.2);' +
     'pointer-events:none;box-sizing:border-box;display:none}' +
+    '.sel{position:fixed;border:1.5px dashed #e5484d;background:rgba(229,72,77,.12);' +
+    'pointer-events:none;box-sizing:border-box;display:none}' +
     '.bar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
     'box-sizing:border-box;width:min(460px,calc(100vw - 24px));background:#1f2430;color:#fff;' +
     'font:13px/1.4 system-ui,"Segoe UI",sans-serif;padding:10px 12px;border-radius:10px;' +
@@ -36,6 +38,8 @@
   cover.className = 'cover';
   var box = doc.createElement('div');
   box.className = 'box';
+  var sel = doc.createElement('div'); // o retângulo que aparece enquanto se arrasta
+  sel.className = 'sel';
   var bar = doc.createElement('div');
   bar.className = 'bar';
   var msg = doc.createElement('div');
@@ -57,6 +61,7 @@
   shadow.appendChild(style);
   shadow.appendChild(cover);
   shadow.appendChild(box);
+  shadow.appendChild(sel);
   shadow.appendChild(bar);
 
   // ----- escolher o seletor -----
@@ -241,6 +246,12 @@
   var earlier = []; // para o botão "Menor" desfazer o "Maior"
   var below = []; // o que há sob o último clique, de cima para baixo
   var finished = false;
+  // Área escolhida arrastando o mouse: os itens que cabem nela e quantos ficaram de fora.
+  var area = null; // { items: [elementos], left: n, skipped: n }
+  var marks = []; // uma moldura vermelha para cada item da área
+  var drag = null; // { x, y, lastX, lastY, moved }: o mouse está apertado
+  var dragged = false; // o "click" que vem logo depois de um arrasto não escolhe nada
+  var DRAG_MIN = 6;
 
   function say(text) {
     msg.textContent = text;
@@ -257,13 +268,44 @@
   function whole(el) {
     return el === root || el === doc.body || el === doc.head;
   }
+  function drawMarks() {
+    var items = area ? area.items : [];
+    while (marks.length < items.length) {
+      var m = doc.createElement('div');
+      m.className = 'box';
+      shadow.appendChild(m);
+      marks.push(m);
+    }
+    for (var i = 0; i < marks.length; i++) {
+      if (i >= items.length) {
+        marks[i].style.display = 'none';
+        continue;
+      }
+      var r = items[i].getBoundingClientRect();
+      marks[i].style.cssText =
+        'display:block;left:' + r.left + 'px;top:' + r.top + 'px;width:' + r.width + 'px;height:' + r.height + 'px';
+    }
+  }
+  function clearArea() {
+    area = null;
+    drawMarks();
+  }
   function refresh() {
     draw(current);
+    drawMarks();
     bigger.disabled = !current || !current.parentElement || whole(current.parentElement);
     smaller.disabled = !current || (!earlier.length && !lower());
     go.disabled = !selector;
-    if (!current) {
-      say('Clique no que você quer esconder. Esc cancela.');
+    if (area) {
+      var n = area.items.length;
+      var out = area.left + area.skipped;
+      say(
+        n + (n === 1 ? ' item' : ' itens') + ' dentro da área. Bloquear esconde ' + (n === 1 ? 'ele' : 'todos') +
+          '. Arraste de novo para refazer.' +
+          (out ? ' ' + out + (out === 1 ? ' ficou' : ' ficaram') + ' de fora: depois, repita a seleção nessa parte.' : '')
+      );
+    } else if (!current) {
+      say('Clique no que você quer esconder, ou segure e arraste para pegar uma área. Esc cancela.');
     } else if (!selector) {
       say('Não consegui montar uma regra para isso. Tente outro elemento.');
     } else {
@@ -275,10 +317,135 @@
       say('Isso é a página inteira. Escolha algo menor.');
       return;
     }
+    area = null;
     current = el;
     selector = selectorFor(el);
     refresh();
   }
+  // ----- selecionar uma área arrastando -----
+  // Escolhe os itens que cabem (quase) inteiros no retângulo: de cada um, só o mais externo.
+  // O que cabe é medido pela caixa do item; quem passa da borda do retângulo por mais de um
+  // quarto da própria área fica de fora (é parte de algo maior que o usuário não pegou).
+  var NOT_ITEMS = /^(script|style|link|meta|head|title|noscript|template|source|track|param|br|wbr|area|base|col|colgroup|option|optgroup|datalist)$/;
+  var MAX_SCAN = 12000;
+  var MAX_ITEMS = 40;
+  var MAX_JOINED = 1000;
+  function share(r, L, T, R, B) {
+    var w = r.right - r.left;
+    var h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return 0;
+    var iw = Math.min(r.right, R) - Math.max(r.left, L);
+    var ih = Math.min(r.bottom, B) - Math.max(r.top, T);
+    if (iw <= 0 || ih <= 0) return 0;
+    return (iw * ih) / (w * h);
+  }
+  function itemsIn(L, T, R, B) {
+    var found = [];
+    var stack = [];
+    var kids = doc.body ? doc.body.children : [];
+    for (var i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    var screen = Math.max(1, window.innerWidth * window.innerHeight);
+    var scanned = 0;
+    while (stack.length && scanned < MAX_SCAN) {
+      var el = stack.pop();
+      scanned++;
+      if (el === host || NOT_ITEMS.test(el.localName)) continue;
+      var r = el.getBoundingClientRect();
+      if (share(r, L, T, R, B) >= 0.75) {
+        var size = (r.right - r.left) * (r.bottom - r.top);
+        var cs = window.getComputedStyle(el);
+        // um bloco que ocupa quase a tela toda só vale se for uma camada por cima do site
+        var page = size > screen * 0.8 && cs.position !== 'fixed';
+        if (cs.visibility !== 'hidden' && !page) {
+          found.push({ el: el, size: size });
+          continue;
+        }
+      }
+      if (el.localName === 'svg') continue;
+      var c = el.children;
+      for (var j = c.length - 1; j >= 0; j--) stack.push(c[j]);
+    }
+    return found;
+  }
+  function selectArea(L, T, R, B) {
+    var found = itemsIn(L, T, R, B);
+    found.sort(function (a, b) {
+      return b.size - a.size;
+    });
+    var items = [];
+    var parts = [];
+    var length = 0;
+    var left = 0;
+    var skipped = 0;
+    for (var i = 0; i < found.length; i++) {
+      if (items.length >= MAX_ITEMS) {
+        left += found.length - i;
+        break;
+      }
+      var rule = selectorFor(found[i].el);
+      if (!rule) {
+        skipped++;
+        continue;
+      }
+      if (parts.indexOf(rule) !== -1) {
+        items.push(found[i].el);
+        continue;
+      }
+      var add = length ? rule.length + 2 : rule.length;
+      if (length + add > MAX_JOINED) {
+        left++;
+        continue;
+      }
+      parts.push(rule);
+      items.push(found[i].el);
+      length += add;
+    }
+    current = null;
+    earlier = [];
+    below = [];
+    if (!items.length) {
+      area = null;
+      selector = '';
+      refresh();
+      say(
+        found.length
+          ? 'Não consegui montar uma regra para o que está na área. Tente outra área ou clique no item.'
+          : 'Nada coube inteiro nessa área. Arraste uma área que envolva o que quer esconder, ou clique no item.'
+      );
+      return;
+    }
+    area = { items: items, left: left, skipped: skipped };
+    selector = parts.join(', ');
+    refresh();
+  }
+  function showSel(x0, y0, x1, y1) {
+    sel.style.cssText =
+      'display:block;left:' + Math.min(x0, x1) + 'px;top:' + Math.min(y0, y1) + 'px;width:' +
+      Math.abs(x1 - x0) + 'px;height:' + Math.abs(y1 - y0) + 'px';
+  }
+  function cancelDrag() {
+    drag = null;
+    sel.style.display = 'none';
+    bar.style.pointerEvents = '';
+  }
+  function moveDrag(x, y) {
+    drag.lastX = x;
+    drag.lastY = y;
+    if (!drag.moved && Math.hypot(x - drag.x, y - drag.y) < DRAG_MIN) return;
+    drag.moved = true;
+    box.style.display = 'none';
+    // por cima da barra, o "solta" iria para um botão desligado (que não recebe o evento)
+    bar.style.pointerEvents = 'none';
+    showSel(drag.x, drag.y, x, y);
+  }
+  function endDrag(x, y) {
+    var d = drag;
+    cancelDrag();
+    if (!d.moved) return; // foi só um clique: o "click" que vem a seguir escolhe o item
+    dragged = true;
+    selectArea(Math.min(d.x, x), Math.min(d.y, y), Math.max(d.x, x), Math.max(d.y, y));
+  }
+
   // Se o item é um quadro/imagem que está sozinho numa caixa (com ou sem rótulo "Publicidade"),
   // a escolha já começa na caixa mais alta que tenha uma regra firme (id ou classe de verdade;
   // nunca só a posição, que valeria para outras páginas do site). "Menor" volta ao item.
@@ -336,15 +503,30 @@
     var x = t.clientX;
     var y = t.clientY;
     if (typeof x !== 'number' || typeof y !== 'number') return;
+    // com o mouse apertado, o arrasto segue mesmo por cima da barra
+    if (drag && (e.type === 'mousemove' || e.type === 'mouseup')) {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      if (e.type === 'mouseup' || e.buttons === 0) endDrag(x, y);
+      else moveDrag(x, y);
+      return;
+    }
     if (inBar(x, y)) return;
     e.stopImmediatePropagation();
     if (e.type === 'click' || e.type === 'contextmenu' || e.type === 'mousedown') e.preventDefault();
-    if (e.type === 'click') {
+    if (e.type === 'mousedown') {
+      dragged = false;
+      if (e.button === 0) drag = { x: x, y: y, lastX: x, lastY: y, moved: false };
+    } else if (e.type === 'click') {
+      if (dragged) {
+        dragged = false;
+        return;
+      }
       below = under(x, y);
       earlier = [];
       choose(below[0]);
       wrapUp();
-    } else if ((e.type === 'mousemove' || e.type === 'pointermove') && !current) {
+    } else if ((e.type === 'mousemove' || e.type === 'pointermove') && !current && !area) {
       var hit = under(x, y)[0];
       if (hit !== last) {
         last = hit;
@@ -366,16 +548,18 @@
     if (next) choose(next);
   });
 
-  function hide(sel) {
-    var css = sel + '{display:none!important}';
+  function hide(rule, items) {
+    var css = rule + '{display:none!important}';
     try {
       var sheet = new CSSStyleSheet();
       sheet.replaceSync(css);
       doc.adoptedStyleSheets = Array.prototype.concat.call(doc.adoptedStyleSheets, [sheet]);
     } catch (e) {
-      try {
-        current.style.setProperty('display', 'none', 'important');
-      } catch (e2) {}
+      items.forEach(function (item) {
+        try {
+          item.style.setProperty('display', 'none', 'important');
+        } catch (e2) {}
+      });
     }
   }
   // Nesta visita, esconde também a caixa que só tinha o item (o espaço em branco e o rótulo).
@@ -383,7 +567,7 @@
   function collapseNow(chain) {
     try {
       var top = chain && chain[chain.length - 1];
-      if (top && top !== current) top.style.setProperty('display', 'none', 'important');
+      if (top && top !== chain[0]) top.style.setProperty('display', 'none', 'important');
     } catch (e) {}
   }
   function send(sel) {
@@ -407,19 +591,30 @@
   function block() {
     if (finished || !selector) return;
     finished = true;
-    var chain = null;
-    try {
-      chain = wrapperChain(current); // antes de esconder: depois o item não tem mais tamanho
-    } catch (e) {}
-    hide(selector);
-    collapseNow(chain);
+    var items = area ? area.items : [current];
+    // antes de esconder: depois o item não tem mais tamanho
+    var chains = items.map(function (item) {
+      try {
+        return wrapperChain(item);
+      } catch (e) {
+        return null;
+      }
+    });
+    hide(selector, items);
+    chains.forEach(collapseNow);
     send(selector);
     box.style.display = 'none';
+    marks.forEach(function (m) {
+      m.style.display = 'none';
+    });
     bigger.disabled = smaller.disabled = go.disabled = cancel.disabled = true;
+    var many = items.length > 1;
     say(
       priv
         ? 'Escondido só nesta página. A aba anônima não guarda regras.'
-        : 'Pronto! Isso não vai mais aparecer neste site.'
+        : many
+          ? 'Pronto! Esses ' + items.length + ' itens não vão mais aparecer neste site.'
+          : 'Pronto! Isso não vai mais aparecer neste site.'
     );
     setTimeout(stop, 1800);
   }
@@ -432,6 +627,13 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopImmediatePropagation();
+      // no meio de um arrasto, Esc só desiste da área
+      if (drag) {
+        // ao soltar o botão depois disso, o "click" que vem a seguir não escolhe nada
+        if (drag.moved) dragged = true;
+        cancelDrag();
+        return;
+      }
       leave();
     } else if (e.key === 'Enter' && selector && !finished) {
       e.preventDefault();
@@ -440,7 +642,9 @@
     }
   }
   function onmove() {
-    if (!finished) draw(current || last);
+    if (finished) return;
+    if (area) drawMarks();
+    else draw(current || last);
   }
   go.addEventListener('click', block);
   cancel.addEventListener('click', leave);

@@ -18,6 +18,7 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
     const F6: u32 = 0x75;
     const F8: u32 = 0x77;
     const F9: u32 = 0x78;
+    const F12: u32 = 0x7B;
     const F11: u32 = 0x7A;
     const NTH: [&str; 9] = [
         "nth\t1", "nth\t2", "nth\t3", "nth\t4", "nth\t5", "nth\t6", "nth\t7", "nth\t8", "nth\t9",
@@ -47,6 +48,8 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
             (false, 0x30 | NUMPAD_0) => "zoom\treset",
             (true, _) if letter('O') => "panel\tbookmarks",
             (true, _) if letter('S') => "split",
+            // ferramentas do desenvolvedor (inspecionar), como no Chrome e no Edge
+            (true, _) if letter('I') || letter('C') => "devtools",
             // como no Chrome: Ctrl+PgUp/PgDn trocam de aba; com Shift, levam a aba para o lado
             (false, PAGE_UP) => "prev",
             (false, PAGE_DOWN) => "next",
@@ -74,6 +77,7 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
         F8 if shift => Some("translate-undo"),
         F8 => Some("translate"),
         F9 => Some("reader"),
+        F12 => Some("devtools"),
         F11 => Some("fullscreen"),
         _ => None,
     }
@@ -108,6 +112,11 @@ mod tests {
         assert_eq!(command(0x77, false, false, false), Some("translate"));
         assert_eq!(command(0x77, false, true, false), Some("translate-undo"));
         assert_eq!(command(0x72, false, false, false), Some("find-next"));
+        assert_eq!(command(0x7B, false, false, false), Some("devtools"));
+        assert_eq!(command('I' as u32, true, true, false), Some("devtools"));
+        assert_eq!(command('C' as u32, true, true, false), Some("devtools"));
+        assert_eq!(command('I' as u32, true, false, false), None, "Ctrl+I é da página (itálico)");
+        assert_eq!(command('C' as u32, true, false, false), None, "Ctrl+C é copiar");
         assert_eq!(command(0x72, false, true, false), Some("find-prev"));
         // zoom: + e - (linha de cima e teclado numérico), 0 volta ao normal
         assert_eq!(command(0xBB, true, false, false), Some("zoom\tin"));

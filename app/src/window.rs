@@ -464,6 +464,8 @@ impl App {
         let view = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_additional_browser_args(self.args.clone())
             .with_browser_extensions_enabled(self.extensions_on)
+            // ferramentas do desenvolvedor só nas páginas (nunca na barra do Pluma)
+            .with_devtools(true)
             .with_incognito(private)
             .with_visible(false)
             .with_focused(false)
@@ -891,6 +893,11 @@ impl App {
                 Effect::FocusPage(id) => {
                     if let Some(page) = self.pages.get(&id) {
                         let _ = page.view.focus();
+                    }
+                }
+                Effect::DevTools(id) => {
+                    if let Some(page) = self.pages.get(&id) {
+                        webview2::open_devtools(&page.view);
                     }
                 }
                 Effect::UiScript(script) => {

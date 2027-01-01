@@ -1,5 +1,16 @@
 # Histórico de mudanças do Pluma
 
+## 0.5.0 — 01/01/2027
+
+**Novo**
+- **Inspecionar e simular celular**: **F12**, **Ctrl+Shift+I** (ou Ctrl+Shift+C) e o item **Inspecionar** do botão direito abrem as ferramentas do desenvolvedor do Edge para a página: elementos, console, rede e a **barra de aparelhos** (o ícone de celular e tablet no alto das ferramentas, ou **Ctrl+Shift+M** lá dentro), que mostra o site como num celular ou tablet, igual ao Edge. Vale para as páginas, nunca para a barra do Pluma.
+
+**Abas**
+- **Arrastar qualquer aba**: antes só dava para arrastar a aba que já estava aberta; nas outras, o primeiro arrasto só trocava de aba e cancelava. Agora você segura e arrasta qualquer aba direto. Ela já aparece como ativa enquanto anda e vira a aba aberta ao soltar (Esc cancela e nada muda).
+
+**Bloqueador**
+- **"Bloquear elemento" com área**: além de clicar num item, agora dá para **segurar e arrastar** o mouse desenhando um retângulo, como a seleção da Área de Trabalho. Todo item que cabe (quase) inteiro na área é marcado e o botão **Bloquear** esconde todos de uma vez, e a caixa que só servia para segurá-los também fecha. A área vira uma regra só, então "Desfazer o último" em Configurações desfaz a área inteira. Itens que só aparecem em parte, ou que passam da borda, ficam de fora: arraste uma área maior para pegá-los. Esc no meio do arrasto só desiste da área.
+
 ## 0.4.0 — 30/12/2026
 
 **Novo**

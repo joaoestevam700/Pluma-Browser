@@ -31,6 +31,7 @@ const ask = (...parts) => new Promise(resolve => {
 
 const WIDTH = 1180, BAR = 84, PAGE = 596;
 let browser, ui, state, visible, focusFind = false;
+const uiIpc = [];   // tudo o que a barra mandou ao núcleo
 const tabs = new Map();
 const log = { allowed: [], blocked: [], actions: [] };
 const errors = [];
@@ -142,13 +143,15 @@ async function run(effect) {
     // a parte do Windows é que abre arquivos e controla o download; aqui só se anota o pedido
     case 'open-file': case 'show-file': case 'cancel-download': case 'pause-download': case 'resume-download':
     case 'extension-pick-file': case 'extension-archive': case 'extension-download': case 'extension-add': case 'extension-remove': case 'extension-enable': case 'extension-open': case 'extensions-folder':
-    case 'pip-script': case 'pip-click': case 'update-check': case 'update-download': case 'update-restart':
+    case 'devtools': case 'pip-script': case 'pip-click': case 'update-check': case 'update-download': case 'update-restart':
     case 'find-start': case 'find-step': case 'find-stop': case 'set-zoom': case 'import-bookmarks': case 'refresh-scriptlets': case 'update-lists': case 'make-default': case 'install-self': case 'window': case 'quit':
       log.actions.push(effect); return;
     // o campo de busca só existe depois do redesenho da barra (a parte do Windows faz igual)
     case 'focus-find': focusFind = true; return;
     case 'ui': return ui.evaluate(effect.script);
     case 'focus-address': return ui.evaluate(() => window.Pluma.focusAddress());
+    // no Windows, dar o foco à página tira o foco da barra: a janela da barra recebe "blur"
+    case 'focus-page': return ui.evaluate(() => window.dispatchEvent(new Event('blur')));
     // sem painel a barra ocupa só o topo; com painel (ou com as abas na vertical) ela cobre a janela toda
     case 'layout': return ui.setViewportSize({ width: WIDTH, height: state.panel || state.vertical ? BAR + PAGE
       : BAR + (state.find.open ? 40 : 0) + (state.context.kind ? 40 : 0) });
@@ -198,7 +201,7 @@ const step = text => console.log('ok -', text);
   browser = await chromium.launch();
   ui = await browser.newPage({ viewport: { width: WIDTH, height: BAR }, deviceScaleFactor: 2 });
   ui.on('pageerror', e => errors.push(e.message));
-  await ui.exposeFunction('__ipc', message => send('cmd', message));
+  await ui.exposeFunction('__ipc', message => { uiIpc.push(message); return send('cmd', message); });
   await ui.addInitScript(() => { window.ipc = { postMessage: m => window.__ipc(m) }; });
   await ui.goto('file://' + path.join(root, 'ui/toolbar.html'));
   await send('start');
@@ -230,7 +233,8 @@ const step = text => console.log('ok -', text);
   assert.equal(state.myFilters, 0, 'uma página sem a senha não cria regras');
   await ui.click('#pick');
   await until('seletor ligado', async () => state.picking === true && (await page().locator('pluma-picker').count()) === 1);
-  assert.equal(await ui.locator('#pick.on').count(), 1);
+  // a barra se redesenha logo depois da resposta do núcleo: espera em vez de olhar no mesmo instante
+  await until('botão aceso', () => ui.locator('#pick.on').count().then(n => n === 1));
   const title = await page().locator('h1').boundingBox();
   await page().mouse.click(title.x + 20, title.y + title.height / 2);
   assert.equal(await page().evaluate(() => window.ran?.length), 1, 'o clique no seletor não chega à página');
@@ -1000,11 +1004,18 @@ const step = text => console.log('ok -', text);
   const before = async i => { const t = await tabBox(i); return { x: t.x + 6, y: t.y + t.height / 2 }; };
   const after = async i => { const t = await tabBox(i); return { x: t.x + t.width - 6, y: t.y + t.height / 2 }; };
 
-  // a primeira aba vai para antes da quarta
+  // a primeira aba vai para antes da quarta (a ativa é a última: a aba arrastada está inativa)
+  await synced();
+  uiIpc.length = 0;
   await drag(0, await before(3), { release: false });
   assert.equal(await ui.locator('#dropline').isVisible(), true, 'a linha mostra onde a aba vai cair');
-  await new Promise(r => setTimeout(r, 200));   // dá tempo de a resposta do "select" chegar no meio do arrasto
+  await new Promise(r => setTimeout(r, 200));
+  // arrastar uma aba que não estava ativa NÃO troca de aba no meio do arrasto (trocar passa o foco do
+  // Windows para a página, a barra perde o foco e o arrasto se desfazia)
+  assert.equal(uiIpc.some(m => m.startsWith('select\t')), false, 'nada de trocar de aba durante o arrasto');
+  assert.notEqual(state.active, a, 'a aba ainda não é a ativa antes de soltar');
   assert.equal(await ui.locator('.tab.dragging').count(), 1, 'a aba arrastada não é trocada no meio do arrasto');
+  assert.equal(await ui.locator('.tab.dragging').evaluate(n => getComputedStyle(n).backgroundColor === getComputedStyle(document.querySelector('.tab.active')).backgroundColor), true, 'mas ela já parece ativa');
   assert.match(await ui.locator('.tab.dragging').getAttribute('style'), /translateX/, 'e acompanha o mouse');
   if (shots) await ui.screenshot({ path: path.join(shots, '9-arrastando.png') });
   assert.equal(await ui.evaluate(() => document.body.classList.contains('dragging-tab')), true);
@@ -1184,6 +1195,16 @@ const step = text => console.log('ok -', text);
   await until('barra volta ao topo', () => ui.viewportSize().height === BAR);
   assert.equal(Math.round((await box('#strip')).height), 38);
   step('abas na vertical: grupos e faixa funcionam e dá para voltar às abas em cima');
+
+  // F12 / Ctrl+Shift+I: o núcleo pede as ferramentas do desenvolvedor da aba ativa
+  {
+    const before = log.actions.filter(a => a.t === 'devtools').length;
+    await send('cmd', 'devtools');
+    const opened = log.actions.filter(a => a.t === 'devtools');
+    assert.equal(opened.length, before + 1, 'pede as ferramentas do desenvolvedor');
+    assert.equal(opened.at(-1).id, state.active, 'da aba que está na tela');
+    step('inspecionar: F12 pede as ferramentas do desenvolvedor da aba ativa');
+  }
 
   assert.deepEqual(errors, []);
   console.log(`\nTUDO CERTO. Pedidos bloqueados: ${log.blocked.length}; liberados: ${log.allowed.length}.`);

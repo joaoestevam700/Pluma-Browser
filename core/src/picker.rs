@@ -7,8 +7,9 @@
 
 use crate::adblock;
 
-/// Tamanho máximo de um seletor guardado.
-pub const MAX_SELECTOR: usize = 400;
+/// Tamanho máximo de um seletor guardado. Uma área escolhida arrastando o mouse vira uma regra só,
+/// com os seletores dos itens separados por vírgula (desfazer volta a área inteira de uma vez).
+pub const MAX_SELECTOR: usize = 1000;
 /// Quantas regras do usuário o Pluma guarda.
 pub const MAX_RULES: usize = 500;
 

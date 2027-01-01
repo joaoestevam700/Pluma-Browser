@@ -422,6 +422,202 @@ const PAGE = `<!doctype html><html><head><style>
     await huge.close();
   }
 
+  // 15. segurar e arrastar: pega todos os itens que cabem na área e bloqueia de uma vez
+  {
+    const AREA = `<!doctype html><html><head><style>
+      body{margin:0;font:14px sans-serif;height:1500px}
+      .bloco{position:absolute;background:#ddd}
+      .bloco.b1{left:100px;top:100px;width:200px;height:100px}
+      .bloco.b2{left:320px;top:100px;width:200px;height:100px}
+      .fora{position:absolute;left:600px;top:100px;width:100px;height:50px;background:#fc0}
+      #caixa{position:absolute;left:50px;top:300px;width:600px;height:200px;background:#cde}
+      #caixa p{position:absolute;left:10px;width:200px;height:30px;margin:0;background:#fff}
+      #caixa .linha-1{top:10px}#caixa .linha-2{top:50px}
+    </style></head><body>
+    <div class="bloco b1" id="ad-a">A</div><div class="bloco b2" id="ad-b">B</div><div class="fora" id="fora">fora</div>
+    <div id="caixa"><p class="linha-1">um</p><p class="linha-2">dois</p></div>
+    <script>window.pageClicks=0;document.addEventListener('click',()=>window.pageClicks++,true);</script>
+    </body></html>`;
+    const openArea = async (html = AREA, token = 't15') => {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.setContent(html);
+      await page.evaluate(() => {
+        window.sent = [];
+        Object.defineProperty(window, 'ipc', { value: { postMessage: m => window.sent.push(m) } });
+        // a sombra fica aberta só para o teste poder ler a mensagem e clicar nos botões
+        const real = Element.prototype.attachShadow;
+        Element.prototype.attachShadow = function (o) { return real.call(this, { ...o, mode: 'open' }); };
+      });
+      await page.evaluate(script(token, false));
+      return page;
+    };
+    const drag = async (page, [x0, y0], [x1, y1], { up = true } = {}) => {
+      await page.mouse.move(x0, y0);
+      await page.mouse.down();
+      await page.mouse.move((x0 + x1) / 2, (y0 + y1) / 2, { steps: 4 });
+      await page.mouse.move(x1, y1, { steps: 4 });
+      if (up) await page.mouse.up();
+    };
+    const said = page => page.locator('.msg').textContent();
+    const rules = async page => (await page.evaluate(() => window.sent)).map(m => m.split('\t')[2]);
+
+    // dois quadros dentro da área: os dois entram; o que está fora e o que passa da borda, não
+    let page = await openArea();
+    await drag(page, [80, 80], [540, 220]);
+    assert.equal(await page.evaluate(() => window.pageClicks), 0, 'arrastar não clica no site');
+    assert.match(await said(page), /^2 itens dentro da área/);
+    assert.equal(await page.locator('.box').evaluateAll(n => n.filter(x => getComputedStyle(x).display === 'block').length), 2, 'uma moldura para cada item');
+    assert.equal(await page.locator('.sel').evaluate(n => getComputedStyle(n).display), 'none', 'o retângulo some ao soltar');
+    assert.deepEqual(await page.evaluate(() => window.sent), [], 'nada é enviado antes de confirmar');
+    assert.equal(await page.getByRole('button', { name: 'Bloquear', exact: true }).isDisabled(), false);
+    assert.equal(await page.getByRole('button', { name: 'Maior', exact: true }).isDisabled(), true, 'Maior/Menor são de um item só');
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await rules(page), ['#ad-a, #ad-b'], 'uma regra só, com os itens separados por vírgula');
+    assert.equal(await visible(page, '#ad-a'), false);
+    assert.equal(await visible(page, '#ad-b'), false);
+    assert.equal(await visible(page, '#fora'), true, 'o que está fora da área fica');
+    assert.equal(await visible(page, '#caixa'), true);
+    assert.match(await said(page), /Esses 2 itens/);
+    // a mesma regra, numa página nova, esconde exatamente os mesmos itens
+    const replay = await openArea();
+    await replay.evaluate(() => window.__plumaPicker());
+    await replay.addStyleTag({ content: (await rules(page))[0] + '{display:none!important}' });
+    assert.deepEqual(
+      await replay.evaluate(() => ['ad-a', 'ad-b', 'fora', 'caixa'].map(i => getComputedStyle(document.getElementById(i)).display !== 'none')),
+      [false, false, true, true]);
+    await replay.close();
+    await page.close();
+
+    // metade do segundo quadro dentro da área: só entra o primeiro
+    page = await openArea();
+    await drag(page, [80, 80], [420, 220]);
+    assert.match(await said(page), /^1 item dentro da área/);
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await rules(page), ['#ad-a']);
+    assert.equal(await visible(page, '#ad-b'), true);
+    await page.close();
+
+    // a caixa inteira entra como um item só (não cada filho); uma parte dela leva só os filhos que cabem
+    page = await openArea();
+    await drag(page, [30, 280], [700, 520]);
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await rules(page), ['#caixa']);
+    await page.close();
+    page = await openArea();
+    await drag(page, [55, 305], [300, 385]);
+    assert.match(await said(page), /^2 itens/);
+    await page.keyboard.press('Enter');
+    const partial = (await rules(page))[0];
+    assert.ok(/linha-1/.test(partial) && /linha-2/.test(partial) && !/^#caixa$/.test(partial), partial);
+    assert.equal(await visible(page, '#caixa'), true, 'a caixa em volta fica');
+    await page.close();
+
+    // nada cabe inteiro: avisa e não deixa bloquear
+    page = await openArea();
+    await drag(page, [120, 120], [200, 170]);
+    assert.match(await said(page), /Nada coube inteiro/);
+    assert.equal(await page.getByRole('button', { name: 'Bloquear', exact: true }).isDisabled(), true);
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await page.evaluate(() => window.sent), []);
+    // um clique logo depois continua escolhendo um item só
+    await click(page, 150, 150);
+    assert.match(await said(page), /Escolhido: #ad-a/);
+    await page.close();
+
+    // movimento de menos de 6 px é clique, não área
+    page = await openArea();
+    await drag(page, [150, 150], [153, 152]);
+    assert.match(await said(page), /Escolhido: #ad-a/);
+    assert.equal(await page.locator('.sel').evaluate(n => getComputedStyle(n).display), 'none');
+    await page.close();
+
+    // refazer a área troca a escolha; clicar depois volta ao modo de um item
+    page = await openArea();
+    await drag(page, [80, 80], [540, 220]);
+    await drag(page, [80, 80], [310, 220]);
+    assert.match(await said(page), /^1 item dentro da área/);
+    await click(page, 400, 150);
+    assert.match(await said(page), /Escolhido: #ad-b/);
+    assert.equal(await page.locator('.box').evaluateAll(n => n.filter(x => getComputedStyle(x).display === 'block').length), 1, 'só a moldura do item clicado');
+    await page.close();
+
+    // Esc no meio do arrasto só desiste da área; o Bloquear elemento continua aberto
+    page = await openArea();
+    await drag(page, [80, 80], [540, 220], { up: false });
+    assert.equal(await page.locator('.sel').evaluate(n => getComputedStyle(n).display), 'block', 'o retângulo aparece enquanto arrasta');
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    assert.equal(await page.locator('pluma-picker').count(), 1, 'a barra continua');
+    assert.deepEqual(await page.evaluate(() => window.sent), [], 'Esc no arrasto não avisa o Pluma');
+    assert.equal(await page.locator('.sel').evaluate(n => getComputedStyle(n).display), 'none');
+    assert.match(await said(page), /Clique no que você quer esconder/);
+    await page.keyboard.press('Escape');
+    assert.deepEqual(await page.evaluate(() => window.sent), ['pluma-pick\tt15\t'], 'o segundo Esc sai');
+    await page.close();
+
+    // soltar o botão por cima da barra também termina o arrasto
+    page = await openArea();
+    await drag(page, [80, 80], [420, 560]);
+    // (o quadro A e as duas linhas da caixa, que cabem quase inteiras; o quadro B e a caixa passam da borda)
+    assert.match(await said(page), /^3 itens dentro da área/);
+    await page.keyboard.press('Enter');
+    const viaBar = (await rules(page))[0];
+    assert.ok(viaBar.startsWith('#ad-a, ') && !/ad-b/.test(viaBar), viaBar);
+    await page.close();
+
+    // soltar fora da janela (o mouse não manda o "solta"): o próximo movimento sem botão termina o arrasto
+    page = await openArea();
+    await page.mouse.move(80, 80);
+    await page.mouse.down();
+    await page.mouse.move(540, 220, { steps: 6 });
+    await page.evaluate(() => window.dispatchEvent(new MouseEvent('mousemove', { clientX: 541, clientY: 221, buttons: 0, bubbles: true })));
+    assert.match(await said(page), /^2 itens dentro da área/);
+    await page.mouse.up();
+    await page.close();
+
+    // página cujo conteúdo todo está numa caixa do tamanho da tela: arrastar a tela inteira pega o que há dentro
+    page = await openArea(`<!doctype html><body style="margin:0"><div id="app" style="position:absolute;inset:0">
+      <div class="cartaz" id="c1" style="position:absolute;left:20px;top:20px;width:300px;height:200px;background:#ccc">um</div>
+      <div class="cartaz" id="c2" style="position:absolute;left:400px;top:300px;width:300px;height:200px;background:#ccc">dois</div></div></body>`);
+    await drag(page, [2, 2], [798, 598]);
+    await page.keyboard.press('Enter');
+    const whole = (await rules(page))[0];
+    assert.ok(!/#app/.test(whole) && /#c1/.test(whole) && /#c2/.test(whole), 'a caixa da página não é escolhida: ' + whole);
+    assert.equal(await visible(page, '#app'), true);
+    await page.close();
+
+    // muitos itens: a regra cabe no limite e o aviso diz quantos ficaram de fora
+    const boxes = Array.from({ length: 60 }, (_, i) => `<div class="cx-${i}" style="position:absolute;left:${10 + (i % 15) * 50}px;top:${10 + Math.floor(i / 15) * 50}px;width:40px;height:40px;background:#ccc"></div>`).join('');
+    page = await openArea(`<!doctype html><body style="margin:0">${boxes}</body>`);
+    await drag(page, [2, 2], [790, 230]);
+    assert.match(await said(page), /^40 itens dentro da área.*20 ficaram de fora/);
+    await page.keyboard.press('Enter');
+    const long = (await rules(page))[0];
+    assert.ok(long.length <= 1000 && long.split(', ').length === 40, 'regra de ' + long.length + ' letras');
+    await page.close();
+
+    // quadro de anúncio numa caixa com rótulo: arrastar só em volta do quadro também fecha o espaço desta visita
+    {
+      const AD = 'https://ads.redepublicitaria.net';
+      page = await browser.newPage({ viewport: { width: 800, height: 700 } });
+      await page.route('**/*', route => route.request().url().startsWith(AD)
+        ? route.fulfill({ contentType: 'text/html', body: '<p>anuncio</p>' })
+        : route.fulfill({ contentType: 'text/html', body: '<style>body{margin:0;font:14px sans-serif}</style><div style="height:30px">topo</div><div id="yfzuum" style="height:300px">PUBLICIDADE<div><iframe id="f" src="' + AD + '/slot" width="300" height="250" style="border:0;display:block;margin:0 auto"></iframe></div></div><p id="depois">texto de depois</p>' }));
+      await page.goto('https://flix.exemplo.com/p');
+      await page.evaluate(() => {
+        window.sent = [];
+        Object.defineProperty(window, 'ipc', { value: { postMessage: m => window.sent.push(m) } });
+      });
+      await page.evaluate(script('t15b', false));
+      await drag(page, [240, 40], [560, 330]);
+      await page.keyboard.press('Enter');
+      assert.deepEqual(await rules(page), ['iframe[src*="redepublicitaria.net"]']);
+      assert.equal(await page.evaluate(() => document.getElementById('yfzuum').getClientRects().length), 0, 'a caixa e o rótulo fecham nesta visita');
+      assert.equal(await page.evaluate(() => document.getElementById('depois').getClientRects().length), 1);
+      await page.close();
+    }
+  }
+
   await browser.close();
   console.log('TUDO CERTO (picker)');
 })().catch(e => {

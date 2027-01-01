@@ -88,6 +88,7 @@ dd{color:var(--muted)}
 .chip .gcount{font-weight:400;opacity:.85}
 .chip.collapsed{opacity:.8}
 .tab.dragging,.chip.dragging{position:relative;z-index:4;opacity:.85;box-shadow:0 4px 14px rgba(0,0,0,.35);pointer-events:none}
+.tab.dragging{background:var(--raised);color:var(--ink)}
 body.dragging-tab,body.dragging-tab *{cursor:grabbing!important}
 #dropline{position:fixed;z-index:6;display:none;background:var(--accent);border-radius:2px;pointer-events:none}
 .tab.grouped{border-top:3px solid var(--g)}
@@ -169,7 +170,7 @@ body.vertical.frameless #strip{padding-top:30px}
       <button type="button" class="icon" id="zoom" hidden aria-label="Zoom da página"></button>
     </form>
     <button class="icon" id="shield" aria-label="Bloqueador neste site"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/></svg><span id="count"></span></button>
-    <button class="icon" id="pick" title="Bloquear elemento: clique no que você quer esconder nesta página" aria-label="Bloquear elemento" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="M10 10l4 4M14 10l-4 4"/></svg></button>
+    <button class="icon" id="pick" title="Bloquear elemento: clique no que você quer esconder ou segure e arraste para pegar uma área inteira" aria-label="Bloquear elemento" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="M10 10l4 4M14 10l-4 4"/></svg></button>
     <button class="icon" id="reader" title="Modo leitura (F9): só o texto da página, sem o resto" aria-label="Modo leitura"><svg viewBox="0 0 24 24"><path d="M4 5.5C6.5 4.5 9.5 4.5 12 6c2.5-1.5 5.5-1.5 8-.5V18c-2.5-1-5.5-1-8 .5-2.5-1.5-5.5-1.5-8-.5z"/><path d="M12 6v12.5"/></svg></button>
     <button class="icon" id="pip" title="Imagem sobre imagem: deixa o vídeo da página flutuando numa janelinha" aria-label="Imagem sobre imagem" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 6h16v12H4z"/><path d="M12 12h6v4h-6z" fill="currentColor"/></svg></button>
     <button class="icon" id="split" title="Tela dividida: duas abas lado a lado (Ctrl+Shift+S)" aria-label="Tela dividida"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM12 5v14"/></svg></button>
@@ -349,6 +350,7 @@ function endDrag(commit) {
       if (d.slot.hint !== undefined) parts.push(d.slot.hint);
       send(...parts);
     }
+    if (commit && d.kind === 'tab' && state && state.active !== d.id) send('select', d.id);
   }
   if (deferredTabs) { const s = deferredTabs; deferredTabs = null; drawTabs(s); }
 }
@@ -362,8 +364,9 @@ document.addEventListener('mousemove', event => {
     drag.moving = true;
     for (const n of drag.nodes) n.classList.add('dragging');
     document.body.classList.add('dragging-tab');
-    // como nos outros navegadores, a aba arrastada vira a aba ativa
-    if (drag.kind === 'tab' && state.active !== drag.id) send('select', drag.id);
+    // A aba arrastada só vira a ativa ao soltar (como nos outros navegadores, ela já parece ativa
+    // enquanto anda). Trocar de aba no começo do arrasto passa o foco do Windows para a página, a barra
+    // perde o foco e o arrasto se desfaz: por isso abas que não estavam ativas não se arrastavam.
   }
   const vertical = document.body.classList.contains('vertical');
   overStrip(vertical, event);

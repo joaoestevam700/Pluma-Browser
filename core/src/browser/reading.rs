@@ -1,4 +1,4 @@
-//! Modo leitura (F9) e impressão (Ctrl+P): rodam um script na página da aba ativa.
+//! Modo leitura (F9) e impressão (Ctrl+P): rodam um script na página da aba ativa. Também o F12.
 
 use super::{is_web, Browser, Effect, Panel};
 use crate::reader;
@@ -29,6 +29,15 @@ impl Browser {
     /// O botão (ou F9): abre a página em modo leitura; apertar de novo fecha.
     pub(super) fn reader_toggle(&mut self) -> Vec<Effect> {
         self.run_on_page(reader::script())
+    }
+
+    /// F12 (ou Ctrl+Shift+I / Ctrl+Shift+C): abre as ferramentas do desenvolvedor da aba ativa. Só
+    /// existe página para inspecionar se a aba não está em repouso.
+    pub(super) fn devtools(&mut self) -> Vec<Effect> {
+        match self.tab(self.active) {
+            Some(tab) if tab.awake => vec![Effect::DevTools(tab.id)],
+            _ => Vec::new(),
+        }
     }
 
     /// Ctrl+P: janela de impressão (a impressora "Salvar como PDF" faz o PDF).
@@ -91,6 +100,32 @@ mod tests {
         assert_eq!(b.panel, Panel::Closed);
         assert!(fx.iter().any(|e| matches!(e, Effect::Layout)));
         assert!(script_of(&fx).is_some());
+    }
+
+    #[test]
+    fn devtools_open_for_the_active_tab_only_when_it_has_a_page() {
+        let mut b = page();
+        let active = b.active;
+        assert_eq!(b.command("devtools", 1), vec![Effect::DevTools(active)]);
+        // também numa aba nova (a página "Nova aba" é uma página como as outras)
+        b.command("new", 2);
+        let fresh = b.active;
+        assert_eq!(b.command("devtools", 3), vec![Effect::DevTools(fresh)]);
+        // com um painel aberto nada muda na tela: só pede as ferramentas
+        b.command("panel\tsettings", 4);
+        assert_eq!(b.command("devtools", 5), vec![Effect::DevTools(fresh)]);
+        assert_eq!(b.panel, Panel::Settings);
+        // aba em repouso não tem página para inspecionar
+        b.tab_mut(fresh).unwrap().awake = false;
+        assert!(b.command("devtools", 6).is_empty());
+    }
+
+    #[test]
+    fn devtools_shortcuts_are_f12_and_ctrl_shift_i_or_c() {
+        assert_eq!(crate::shortcuts::command(0x7B, false, false, false), Some("devtools"));
+        assert_eq!(crate::shortcuts::command('I' as u32, true, true, false), Some("devtools"));
+        assert_eq!(crate::shortcuts::command('C' as u32, true, true, false), Some("devtools"));
+        assert_eq!(crate::shortcuts::command('I' as u32, true, false, false), None);
     }
 
     #[test]
