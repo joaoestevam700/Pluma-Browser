@@ -40,6 +40,7 @@ fn effect_json(browser: &Browser, effect: &Effect) -> String {
         Effect::Reload(id) => simple("reload", *id),
         Effect::FocusPage(id) => simple("focus-page", *id),
         Effect::DevTools(id) => simple("devtools", *id),
+        Effect::Mobile { id, on, reload } => format!("{{\"t\":\"mobile\",\"id\":{id},\"on\":{on},\"reload\":{reload}}}"),
         Effect::Cosmetic(id) => {
             let url = browser.tab(*id).map_or("", |t| t.url.as_str());
             let script = browser.shield.borrow().cosmetic_script(url);

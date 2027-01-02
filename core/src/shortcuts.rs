@@ -48,6 +48,8 @@ pub fn command(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static 
             (false, 0x30 | NUMPAD_0) => "zoom\treset",
             (true, _) if letter('O') => "panel\tbookmarks",
             (true, _) if letter('S') => "split",
+            // "Página para celular" (o mesmo atalho do modo de aparelhos das ferramentas do Edge)
+            (true, _) if letter('M') => "mobile",
             // ferramentas do desenvolvedor (inspecionar), como no Chrome e no Edge
             (true, _) if letter('I') || letter('C') => "devtools",
             // como no Chrome: Ctrl+PgUp/PgDn trocam de aba; com Shift, levam a aba para o lado
@@ -113,6 +115,8 @@ mod tests {
         assert_eq!(command(0x77, false, true, false), Some("translate-undo"));
         assert_eq!(command(0x72, false, false, false), Some("find-next"));
         assert_eq!(command(0x7B, false, false, false), Some("devtools"));
+        assert_eq!(command('M' as u32, true, true, false), Some("mobile"));
+        assert_eq!(command('M' as u32, true, false, false), None);
         assert_eq!(command('I' as u32, true, true, false), Some("devtools"));
         assert_eq!(command('C' as u32, true, true, false), Some("devtools"));
         assert_eq!(command('I' as u32, true, false, false), None, "Ctrl+I é da página (itálico)");

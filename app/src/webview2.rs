@@ -11,6 +11,7 @@ use pluma_core::adblock;
 use pluma_core::browser::Id;
 use pluma_core::downloads::{dialog_filter, file_name, folder, free_path, DownloadState};
 use pluma_core::extensions;
+use pluma_core::mobile;
 use pluma_core::shield::Shield;
 use pluma_core::shortcuts;
 use pluma_core::translate;
@@ -857,6 +858,50 @@ fn send_mouse_steps(
         }));
         core.CallDevToolsProtocolMethod(w!("Input.dispatchMouseEvent"), &HSTRING::from(params), &handler)
     }
+}
+
+/// Manda pedidos ao protocolo de depuração do Chromium um depois do outro (cada um só sai quando o
+/// anterior terminou). `done(false)` se algum falhar; `done(true)` depois do último.
+fn send_protocol_steps(
+    core: ICoreWebView2,
+    mut steps: VecDeque<(&'static str, String)>,
+    done: Rc<dyn Fn(bool)>,
+) -> Result<()> {
+    let Some((method, params)) = steps.pop_front() else {
+        done(true);
+        return Ok(());
+    };
+    let (next_core, next_done) = (core.clone(), Rc::clone(&done));
+    unsafe {
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, _| {
+            if result.is_err() {
+                next_done(false);
+            } else if send_protocol_steps(next_core, steps, Rc::clone(&next_done)).is_err() {
+                next_done(false);
+            }
+            Ok(())
+        }));
+        core.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler)
+    }
+}
+
+/// "Página para celular": liga ou desliga, nesta página, o modo de celular do motor, a tela de toque
+/// e a identificação de celular (os pedidos estão em `pluma_core::mobile`). `done(true)` quando os
+/// três terminaram; só então a página recarrega, para o site já ver a identificação nova.
+pub fn set_mobile(view: &WebView, on: bool, done: Rc<dyn Fn(bool)>) -> Result<()> {
+    let core = view.webview();
+    // a identificação normal do motor, de onde sai a versão do Chrome
+    let mut agent = String::new();
+    unsafe {
+        if let Ok(settings) = core.Settings().and_then(|s| s.cast::<ICoreWebView2Settings2>()) {
+            let mut text = PWSTR::null();
+            if settings.UserAgent(&mut text).is_ok() {
+                agent = take_pwstr(text);
+            }
+        }
+    }
+    let steps: VecDeque<(&'static str, String)> = mobile::calls(on, &agent).into();
+    send_protocol_steps(core, steps, done)
 }
 
 /// As extensões que o WebView2 já aceitou nesta abertura, pela pasta delas. Servem para ligar,

@@ -100,6 +100,10 @@ pub enum UserEvent {
     PagePick(Id, String),
     /// O clique que faz o vídeo flutuar não pôde ser feito nesta aba.
     PipClickFailed(Id),
+    /// O motor terminou de trocar a "Página para celular" desta aba: agora ela recarrega.
+    MobileApplied(Id),
+    /// O motor não conseguiu trocar a "Página para celular" desta aba.
+    MobileFailed(Id),
     /// O bloqueador foi remontado do zero em outro fio (depois de apagar regras do usuário).
     Engine(Box<Engine>),
     /// O usuário escolheu um arquivo na janela "Adicionar extensão".
@@ -851,6 +855,21 @@ impl App {
                         }
                     }
                 }
+                Effect::Mobile { id, on, reload } => {
+                    if let Some(page) = self.pages.get(&id) {
+                        let proxy = self.proxy.clone();
+                        let finished: Rc<dyn Fn(bool)> = Rc::new(move |ok| {
+                            if !ok {
+                                let _ = proxy.send_event(UserEvent::MobileFailed(id));
+                            } else if reload {
+                                let _ = proxy.send_event(UserEvent::MobileApplied(id));
+                            }
+                        });
+                        if webview2::set_mobile(&page.view, on, Rc::clone(&finished)).is_err() {
+                            finished(false);
+                        }
+                    }
+                }
                 Effect::ReloadEngine => {
                     // montar o motor (centenas de milhares de regras) não pode travar a janela
                     let proxy = self.proxy.clone();
@@ -1006,6 +1025,8 @@ impl App {
             UserEvent::ImportFiles(kind, files) => self.browser.import_files(&kind, &files),
             UserEvent::PagePick(id, body) => self.browser.page_message(id, &body),
             UserEvent::PipClickFailed(id) => self.browser.pip_click_failed(id),
+            UserEvent::MobileApplied(id) => vec![Effect::Reload(id)],
+            UserEvent::MobileFailed(id) => self.browser.mobile_failed(id),
             UserEvent::ExtensionFile(path) => self.browser.extension_file_chosen(&path),
             UserEvent::ExtensionInstalled(result) => self.browser.extension_installed(result),
             UserEvent::ExtensionPage(url) => self.browser.open_extension_page(&url, now),

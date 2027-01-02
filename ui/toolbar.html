@@ -22,6 +22,9 @@ header{flex:none;border-bottom:1px solid var(--line)}
 .tab.private{background:var(--private);color:var(--ink)}
 .tab.asleep .name{opacity:.55;font-style:italic}
 .tab .name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tab .hico{flex:none;width:15px;height:15px;margin-right:-1px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.tab.active .hico{color:var(--accent)}
+body.phone{background:var(--bg)}
 .tab .spin{flex:none;width:10px;height:10px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--accent);animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.tab .spin{animation:none}}
@@ -173,6 +176,7 @@ body.vertical.frameless #strip{padding-top:30px}
     <button class="icon" id="pick" title="Bloquear elemento: clique no que você quer esconder ou segure e arraste para pegar uma área inteira" aria-label="Bloquear elemento" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="M10 10l4 4M14 10l-4 4"/></svg></button>
     <button class="icon" id="reader" title="Modo leitura (F9): só o texto da página, sem o resto" aria-label="Modo leitura"><svg viewBox="0 0 24 24"><path d="M4 5.5C6.5 4.5 9.5 4.5 12 6c2.5-1.5 5.5-1.5 8-.5V18c-2.5-1-5.5-1-8 .5-2.5-1.5-5.5-1.5-8-.5z"/><path d="M12 6v12.5"/></svg></button>
     <button class="icon" id="pip" title="Imagem sobre imagem: deixa o vídeo da página flutuando numa janelinha" aria-label="Imagem sobre imagem" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 6h16v12H4z"/><path d="M12 12h6v4h-6z" fill="currentColor"/></svg></button>
+    <button class="icon" id="mobile" title="Página para celular" aria-label="Página para celular" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg></button>
     <button class="icon" id="split" title="Tela dividida: duas abas lado a lado (Ctrl+Shift+S)" aria-label="Tela dividida"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM12 5v14"/></svg></button>
     <button class="icon" id="history" title="Histórico (Ctrl+H)" aria-label="Histórico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg></button>
     <button class="icon" id="bookmarks" title="Favoritos (Ctrl+Shift+O)" aria-label="Favoritos"><svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z"/></svg></button>
@@ -210,8 +214,22 @@ function el(tag, attributes = {}, text) {
   return node;
 }
 
+// a casinha da aba Início (a mesma do botão de página inicial)
+function homeIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'hico');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M4 11l8-7 8 7M6 10v10h12V10');
+  svg.append(path);
+  return svg;
+}
+
 function drawTabs(s) {
   document.body.classList.toggle('vertical', !!s.vertical);
+  document.body.classList.toggle('phone', !!s.phone);
   // durante o arrasto os elementos não podem ser trocados; o desenho espera o fim
   if (drag && drag.moving) { deferredTabs = s; return; }
   const key = JSON.stringify([s.tabs, s.active, s.groups, s.split]);
@@ -225,7 +243,7 @@ function drawTabs(s) {
     if (group && group.id !== lastGroup) nodes.push(groupChip(group));
     lastGroup = group ? group.id : 0;
     if (group && group.collapsed) continue;
-    const classes = ['tab', t.id === s.active && 'active', t.private && 'private', t.asleep && 'asleep',
+    const classes = ['tab', t.id === s.active && 'active', t.private && 'private', t.asleep && 'asleep', t.home && 'home',
       group && 'grouped ' + 'g-' + group.color, s.split.includes(t.id) && 'paired'];
     const tab = el('div', {
       class: classes.filter(Boolean).join(' '),
@@ -234,6 +252,7 @@ function drawTabs(s) {
       title: t.asleep ? t.title + ' (em repouso para economizar memória)' : t.title
     });
     if (t.loading) tab.append(el('span', { class: 'spin' }));
+    if (t.home) tab.append(homeIcon());
     const close = el('button', { class: 'x', 'aria-label': 'Fechar aba', title: 'Fechar (Ctrl+W)' }, '×');
     close.onclick = event => { event.stopPropagation(); send('close', t.id); };
     tab.append(el('span', { class: 'name' }, t.title), close);
@@ -687,7 +706,7 @@ function setting(title, help, control) {
 const TOOLBAR_CHOICES = [
   ['home', 'home', 'Página inicial'], ['star', 'star', 'Favoritar (estrela no endereço)'], ['shield', 'shield', 'Escudo do bloqueador'],
   ['pick', 'pick', 'Bloquear elemento'], ['reader', 'reader', 'Modo leitura'], ['pip', 'pip', 'Imagem sobre imagem'],
-  ['split', 'split', 'Tela dividida'], ['history', 'history', 'Histórico'], ['bookmarks', 'bookmarks', 'Favoritos'],
+  ['mobile', 'mobile', 'Página para celular'], ['split', 'split', 'Tela dividida'], ['history', 'history', 'Histórico'], ['bookmarks', 'bookmarks', 'Favoritos'],
   ['extensions', 'ext-button', 'Extensões'], ['downloads', 'downloads', 'Downloads']
 ];
 
@@ -883,7 +902,7 @@ function settingsPage(page, s) {
     ['Ctrl+T', 'Nova aba'], ['Ctrl+Shift+N', 'Aba anônima'], ['Ctrl+W', 'Fechar aba'],
     ['Ctrl+Shift+T', 'Reabrir aba fechada'], ['Ctrl+Tab', 'Próxima aba'], ['Ctrl+L', 'Ir para o endereço'],
     ['Ctrl+D', 'Favoritar'], ['Ctrl+H', 'Histórico'], ['Ctrl+J', 'Downloads'], ['Ctrl+F', 'Procurar na página'],
-    ['F3 / Shift+F3', 'Próximo / anterior resultado'], ['F8 / Shift+F8', 'Traduzir a página / voltar ao original'], ['F9', 'Modo leitura'], ['Ctrl+Shift+S', 'Tela dividida'], ['Ctrl + / −', 'Zoom do site'], ['Ctrl+0', 'Zoom normal'], ['F11', 'Tela cheia']
+    ['F3 / Shift+F3', 'Próximo / anterior resultado'], ['F8 / Shift+F8', 'Traduzir a página / voltar ao original'], ['F9', 'Modo leitura'], ['F12', 'Inspecionar'], ['Ctrl+Shift+M', 'Página para celular'], ['Ctrl+Shift+S', 'Tela dividida'], ['Ctrl + / −', 'Zoom do site'], ['Ctrl+0', 'Zoom normal'], ['F11', 'Tela cheia']
   ]) shortcuts.append(el('dt', {}, keys), el('dd', {}, what));
   page.append(
     head,
@@ -1026,6 +1045,8 @@ window.Pluma = {
     $('pick').disabled = !/^https?:/.test(s.url);
     $('pick').classList.toggle('on', s.picking);
     $('pick').setAttribute('aria-pressed', String(s.picking));
+    $('mobile').classList.toggle('on', !!s.phone);
+    $('mobile').setAttribute('aria-pressed', String(!!s.phone));
     $('split').classList.toggle('on', s.split.length === 2);
     $('split').setAttribute('aria-pressed', String(s.split.length === 2));
     $('zoom').hidden = s.zoom === 100;
@@ -1047,7 +1068,7 @@ window.Pluma = {
 };
 
 $('new').onclick = () => send('new');
-for (const name of ['back', 'forward', 'reload', 'home', 'shield', 'pick', 'reader', 'pip']) $(name).onclick = () => send(name);
+for (const name of ['back', 'forward', 'reload', 'home', 'shield', 'pick', 'reader', 'pip', 'mobile']) $(name).onclick = () => send(name);
 $('star').onclick = () => send('bookmark');
 $('split').onclick = () => send('split');
 $('zoom').onclick = () => send('zoom', 'reset');

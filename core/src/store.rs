@@ -18,8 +18,8 @@ pub struct Entry {
 
 /// Botões da barra que a pessoa pode esconder. Voltar, avançar, recarregar, o endereço e as
 /// configurações ficam sempre (sem eles não dá para usar nem desfazer a escolha).
-pub const TOOLBAR_BUTTONS: [&str; 11] = [
-    "home", "star", "shield", "pick", "reader", "pip", "split", "history", "bookmarks", "extensions", "downloads",
+pub const TOOLBAR_BUTTONS: [&str; 12] = [
+    "home", "star", "shield", "pick", "reader", "pip", "mobile", "split", "history", "bookmarks", "extensions", "downloads",
 ];
 
 pub fn valid_toolbar_button(name: &str) -> bool {

@@ -143,7 +143,7 @@ async function run(effect) {
     // a parte do Windows é que abre arquivos e controla o download; aqui só se anota o pedido
     case 'open-file': case 'show-file': case 'cancel-download': case 'pause-download': case 'resume-download':
     case 'extension-pick-file': case 'extension-archive': case 'extension-download': case 'extension-add': case 'extension-remove': case 'extension-enable': case 'extension-open': case 'extensions-folder':
-    case 'devtools': case 'pip-script': case 'pip-click': case 'update-check': case 'update-download': case 'update-restart':
+    case 'devtools': case 'mobile': case 'pip-script': case 'pip-click': case 'update-check': case 'update-download': case 'update-restart':
     case 'find-start': case 'find-step': case 'find-stop': case 'set-zoom': case 'import-bookmarks': case 'refresh-scriptlets': case 'update-lists': case 'make-default': case 'install-self': case 'window': case 'quit':
       log.actions.push(effect); return;
     // o campo de busca só existe depois do redesenho da barra (a parte do Windows faz igual)
@@ -153,7 +153,7 @@ async function run(effect) {
     // no Windows, dar o foco à página tira o foco da barra: a janela da barra recebe "blur"
     case 'focus-page': return ui.evaluate(() => window.dispatchEvent(new Event('blur')));
     // sem painel a barra ocupa só o topo; com painel (ou com as abas na vertical) ela cobre a janela toda
-    case 'layout': return ui.setViewportSize({ width: WIDTH, height: state.panel || state.vertical ? BAR + PAGE
+    case 'layout': return ui.setViewportSize({ width: WIDTH, height: state.panel || state.vertical || state.phone ? BAR + PAGE
       : BAR + (state.find.open ? 40 : 0) + (state.context.kind ? 40 : 0) });
   }
 }
@@ -1204,6 +1204,72 @@ const step = text => console.log('ok -', text);
     assert.equal(opened.length, before + 1, 'pede as ferramentas do desenvolvedor');
     assert.equal(opened.at(-1).id, state.active, 'da aba que está na tela');
     step('inspecionar: F12 pede as ferramentas do desenvolvedor da aba ativa');
+  }
+
+  // "Página para celular": botão da barra que liga e desliga na aba ativa
+  {
+    const button = ui.locator('#mobile');
+    const phoneCalls = () => log.actions.filter(a => a.t === 'mobile');
+    assert.equal(await button.getAttribute('title'), 'Página para celular');
+    assert.equal(await button.getAttribute('aria-label'), 'Página para celular');
+    assert.equal(await button.isVisible(), true);
+    assert.equal(await ui.evaluate(() => document.body.classList.contains('phone')), false);
+    const first = phoneCalls().length;
+    const active = state.active;
+    await button.click();
+    await until('celular ligado', () => state.phone === true);
+    // os pedidos saem depois da resposta do núcleo (o estado chega antes): espera
+    await until('pedido ao motor', () => phoneCalls().length === first + 1);
+    assert.deepEqual(phoneCalls().at(-1), { t: 'mobile', id: active, on: true, reload: true }, 'pede ao motor, com recarga no fim');
+    await until('botão aceso', () => button.evaluate(n => n.classList.contains('on') && n.getAttribute('aria-pressed') === 'true'));
+    await until('fundo dos lados', () => ui.evaluate(() => document.body.classList.contains('phone')));
+    await until('a barra cobre a janela', () => ui.viewportSize().height === BAR + PAGE);
+    if (shots) await ui.screenshot({ path: path.join(shots, '10-celular.png') });
+    // outra aba começa normal; voltar à primeira mostra o celular de novo
+    await send('cmd', 'new');
+    await until('aba nova sem celular', async () => state.phone === false && !(await ui.evaluate(() => document.body.classList.contains('phone'))) && (await ui.locator('#mobile.on').count()) === 0);
+    await until('barra só em cima', () => ui.viewportSize().height === BAR);
+    await send('cmd', 'select', active);
+    await until('celular de volta', async () => state.phone === true && (await ui.locator('#mobile.on').count()) === 1);
+    // desligar pelo atalho Ctrl+Shift+M (o núcleo recebe o comando "mobile")
+    await send('cmd', 'mobile');
+    await until('celular desligado', () => state.phone === false);
+    assert.deepEqual(phoneCalls().at(-1), { t: 'mobile', id: active, on: false, reload: true });
+    await until('botão apagado', async () => (await ui.locator('#mobile.on').count()) === 0 && (await button.getAttribute('aria-pressed')) === 'false');
+    await until('barra só em cima de novo', () => ui.viewportSize().height === BAR);
+    // o botão pode ser escondido em Configurações e o atalho continua valendo
+    await send('cmd', 'toolbar-button\tmobile\t0');
+    await until('botão escondido', async () => (await button.isVisible()) === false);
+    await send('cmd', 'mobile');
+    await until('atalho com o botão escondido', () => state.phone === true);
+    await send('cmd', 'mobile');
+    await send('cmd', 'toolbar-button\tmobile\t1');
+    await until('botão de volta', () => button.isVisible());
+    step('página para celular: botão, fundo dos lados, uma aba de cada vez, atalho e botão escondível');
+  }
+
+  // Início: fechar a última aba não fecha o navegador
+  {
+    const quits = () => log.actions.filter(a => a.t === 'quit').length;
+    const quitsBefore = quits();
+    while (state.tabs.length > 1) await send('cmd', 'close');
+    await send('cmd', 'go\texemplo.com');
+    await send('cmd', 'close');
+    await until('o Início aparece', async () => state.tabs.length === 1 && state.tabs[0].home === true);
+    assert.equal(quits(), quitsBefore, 'fechar a última aba não fecha o navegador');
+    assert.equal(state.tabs[0].title, 'Início');
+    assert.equal(state.tabs[0].private, false);
+    assert.equal(await ui.locator('.tab').count(), 1);
+    await until('aba com a casinha', async () => (await ui.locator('.tab.home .hico').count()) === 1 && (await ui.textContent('.tab .name')) === 'Início');
+    if (shots) await ui.screenshot({ path: path.join(shots, '11-inicio.png') });
+    // fechar esse Início também devolve outro Início
+    await ui.click('.tab .x');
+    await until('outro Início', async () => state.tabs.length === 1 && state.tabs[0].home === true && (await ui.locator('.tab.home').count()) === 1);
+    assert.equal(quits(), quitsBefore);
+    // fechar a janela continua fechando
+    await send('cmd', 'win-close');
+    assert.equal(quits(), quitsBefore + 1);
+    step('Início: fechar a última aba volta para o Início (com a casinha) e a janela continua fechando pelo X');
   }
 
   assert.deepEqual(errors, []);

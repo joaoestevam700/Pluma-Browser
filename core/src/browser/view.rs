@@ -12,6 +12,17 @@ pub const CONTEXT_HEIGHT: f64 = 40.0;
 /// Espaço entre as duas páginas da tela dividida, em pixels da tela.
 const SPLIT_GAP: u32 = 4;
 
+/// A parte de `area` que a "Página para celular" usa: a largura de um celular, no meio (ou a área
+/// toda, se ela for mais estreita que isso).
+pub fn phone_area(area: Area, scale: f64) -> Area {
+    let width = ((crate::mobile::PHONE_WIDTH * scale).round() as u32).clamp(1, area.width.max(1));
+    Area {
+        x: area.x + (area.width - width.min(area.width)) / 2,
+        width: width.min(area.width),
+        ..area
+    }
+}
+
 impl Browser {
     /// A aba está numa das duas metades da tela dividida?
     pub fn in_split(&self, id: Id) -> bool {
@@ -192,6 +203,58 @@ mod tests {
         let (ui, page) = b.layout(100, 50, 1.0);
         let page = page.unwrap();
         assert!(ui.is_some() && page.x <= 100 && page.y <= 50 && page.x + page.width <= 100 && page.y + page.height <= 50);
+    }
+
+    #[test]
+    fn a_phone_page_is_phone_wide_in_the_middle_and_the_bar_paints_the_sides() {
+        let mut b = browser(2);
+        b.command("select\t1", 2);
+        // desligada: tudo como sempre (barra só em cima)
+        let (ui, page) = b.layout(1200, 800, 1.0);
+        assert_eq!((ui.unwrap().height, page.unwrap().width), (84, 1200));
+        b.command("mobile", 3);
+        let (ui, page) = b.layout(1200, 800, 1.0);
+        assert_eq!(ui, Some(WINDOW), "a barra cobre a janela para pintar o fundo dos lados");
+        assert_eq!(page, Some(Area { x: 405, y: 84, width: 390, height: 716 }));
+        // escala do Windows (150%): 390 pixels lógicos = 585 da tela
+        let (_, page) = b.layout(1200, 800, 1.5);
+        let page = page.unwrap();
+        assert_eq!((page.width, page.x), (585, (1200 - 585) / 2));
+        assert_eq!(page.x * 2 + page.width, 1200 - 1, "no meio (a sobra de um ponto vai para a direita)");
+        // janela mais estreita que um celular: a página usa a largura toda
+        let (_, page) = b.layout(300, 800, 1.0);
+        assert_eq!((page.unwrap().x, page.unwrap().width), (0, 300));
+        // só vale para a aba em que foi ligada
+        b.command("select\t2", 4);
+        assert_eq!(b.layout(1200, 800, 1.0).1.unwrap().width, 1200);
+        assert!(b.state_json().contains("\"phone\":false"));
+        b.command("select\t1", 5);
+        assert!(b.state_json().contains("\"phone\":true"));
+        // faixas extras (busca) empurram a página para baixo
+        b.command("find", 6);
+        assert_eq!(b.layout(1200, 800, 1.0).1.unwrap().y, 124);
+        b.command("find-close", 7);
+        // com as abas na vertical, o celular fica no meio do que sobra ao lado da coluna
+        b.command("vertical\t1", 8);
+        let (ui, page) = b.layout(1200, 800, 1.0);
+        assert_eq!(ui, Some(WINDOW));
+        assert_eq!(page, Some(Area { x: 220 + (980 - 390) / 2, y: 46, width: 390, height: 754 }));
+        b.command("vertical\t0", 9);
+        // painel aberto e tela cheia continuam iguais ao modo normal
+        b.command("panel\thistory", 10);
+        assert_eq!(b.layout(1200, 800, 1.0), (Some(WINDOW), None));
+        b.command("panel\tnone", 11);
+        // na tela dividida as duas páginas ficam lado a lado, sem encolher
+        b.command("split", 12);
+        assert!(b.split.is_some());
+        let (ui, page) = b.layout(1200, 800, 1.0);
+        assert_eq!(ui.unwrap().height, 84);
+        assert_eq!(page.unwrap().width, 1200, "a área das duas páginas é a da janela");
+        // desligar devolve a página à janela toda
+        b.command("split", 13);
+        b.command("mobile", 14);
+        let (ui, page) = b.layout(1200, 800, 1.0);
+        assert_eq!((ui.unwrap().height, page.unwrap().width), (84, 1200));
     }
 
     #[test]

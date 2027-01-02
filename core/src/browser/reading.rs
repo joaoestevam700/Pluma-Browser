@@ -1,6 +1,6 @@
 //! Modo leitura (F9) e impressão (Ctrl+P): rodam um script na página da aba ativa. Também o F12.
 
-use super::{is_web, Browser, Effect, Panel};
+use super::{is_web, Browser, Effect, Id, Panel};
 use crate::reader;
 
 impl Browser {
@@ -36,6 +36,45 @@ impl Browser {
     pub(super) fn devtools(&mut self) -> Vec<Effect> {
         match self.tab(self.active) {
             Some(tab) if tab.awake => vec![Effect::DevTools(tab.id)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// O botão "Página para celular" (ou Ctrl+Shift+M): liga ou desliga, na aba ativa, a simulação de
+    /// celular. Quem faz o trabalho no motor é o Windows (`Effect::Mobile`); aqui ficam a escolha da
+    /// aba e o tamanho da página (`Browser::layout` deixa a página com a largura de um celular).
+    pub(super) fn mobile_toggle(&mut self) -> Vec<Effect> {
+        let Some(tab) = self.tab(self.active) else {
+            return Vec::new();
+        };
+        if !tab.awake {
+            return Vec::new();
+        }
+        let (id, on) = (tab.id, !tab.mobile);
+        if let Some(t) = self.tab_mut(id) {
+            t.mobile = on;
+        }
+        // com um painel aberto (configurações, histórico…) a página nem aparece: fecha o painel
+        self.panel = Panel::Closed;
+        vec![
+            Effect::Layout,
+            Effect::Mobile {
+                id,
+                on,
+                reload: true,
+            },
+            Effect::Render,
+        ]
+    }
+
+    /// O motor não conseguiu trocar a simulação de celular desta página: a aba volta a ser normal
+    /// (o botão se desliga e a página volta à largura da janela).
+    pub fn mobile_failed(&mut self, id: Id) -> Vec<Effect> {
+        match self.tab_mut(id) {
+            Some(t) if t.mobile => {
+                t.mobile = false;
+                vec![Effect::Layout, Effect::Render]
+            }
             _ => Vec::new(),
         }
     }
@@ -118,6 +157,84 @@ mod tests {
         // aba em repouso não tem página para inspecionar
         b.tab_mut(fresh).unwrap().awake = false;
         assert!(b.command("devtools", 6).is_empty());
+    }
+
+    #[test]
+    fn page_for_phone_is_a_switch_on_the_active_tab() {
+        let mut b = page();
+        let id = b.active;
+        assert!(!b.tab(id).unwrap().mobile && b.state_json().contains("\"phone\":false"));
+        // ligar: ajusta o tamanho da página, pede ao motor (com recarga no fim) e redesenha a barra
+        let fx = b.command("mobile", 1);
+        assert_eq!(fx, vec![Effect::Layout, Effect::Mobile { id, on: true, reload: true }, Effect::Render]);
+        assert!(b.tab(id).unwrap().mobile && b.state_json().contains("\"phone\":true"));
+        // desligar
+        let fx = b.command("mobile", 2);
+        assert!(fx.contains(&Effect::Mobile { id, on: false, reload: true }) && fx.contains(&Effect::Layout));
+        assert!(!b.tab(id).unwrap().mobile && b.state_json().contains("\"phone\":false"));
+        // com um painel aberto, o painel fecha (a página precisa aparecer)
+        b.command("panel\tsettings", 3);
+        let fx = b.command("mobile", 4);
+        assert_eq!(b.panel, Panel::Closed);
+        assert!(fx.contains(&Effect::Mobile { id, on: true, reload: true }));
+    }
+
+    #[test]
+    fn if_the_engine_refuses_the_phone_tab_goes_back_to_normal() {
+        let mut b = page();
+        let id = b.active;
+        b.command("mobile", 1);
+        assert!(b.mobile_failed(id + 9).is_empty(), "aba que não existe");
+        assert_eq!(b.mobile_failed(id), vec![Effect::Layout, Effect::Render]);
+        assert!(!b.tab(id).unwrap().mobile && b.state_json().contains("\"phone\":false"));
+        assert!(b.mobile_failed(id).is_empty(), "já estava normal");
+    }
+
+    #[test]
+    fn each_tab_has_its_own_phone_switch_and_the_navigation_keeps_it() {
+        let mut b = page();
+        let first = b.active;
+        b.command("mobile", 1);
+        b.command("new", 2);
+        let second = b.active;
+        assert!(!b.tab(second).unwrap().mobile, "aba nova começa normal");
+        assert!(b.state_json().contains("\"phone\":false"));
+        b.command("select\t1", 3);
+        assert_eq!(b.active, first);
+        assert!(b.state_json().contains("\"phone\":true"));
+        // trocar de endereço na aba não desliga
+        b.command("go\toutro.example", 4);
+        assert!(b.tab(first).unwrap().mobile);
+        // fechar a aba leva a escolha embora; a seguinte não herda
+        b.command("close", 5);
+        assert!(!b.state_json().contains("\"phone\":true"));
+    }
+
+    #[test]
+    fn a_phone_tab_that_went_to_sleep_is_a_phone_again_before_its_page_loads() {
+        let mut b = page();
+        let first = b.active;
+        b.command("mobile", 1);
+        b.command("new", 2);
+        assert!(b.put_to_sleep(first).contains(&Effect::Destroy(first)));
+        assert!(b.tab(first).unwrap().mobile, "dormir não desliga");
+        let fx = b.command(&format!("select\t{first}"), 3);
+        let at = |want: &dyn Fn(&Effect) -> bool| fx.iter().position(want).expect("efeito");
+        let create = at(&|e| matches!(e, Effect::Create { id, .. } if *id == first));
+        let mobile = at(&|e| *e == Effect::Mobile { id: first, on: true, reload: false });
+        let load = at(&|e| matches!(e, Effect::Load { id, .. } if *id == first));
+        assert!(create < mobile && mobile < load, "{fx:?}");
+    }
+
+    #[test]
+    fn page_for_phone_can_be_hidden_from_the_bar_and_has_a_shortcut() {
+        let mut b = page();
+        assert!(!b.state_json().contains("\"hiddenButtons\":[\"mobile\""));
+        b.command("toolbar-button\tmobile\t0", 1);
+        assert!(b.state_json().contains("\"hiddenButtons\":[\"mobile\"]"));
+        b.command("toolbar-button\tmobile\t1", 2);
+        assert!(b.state_json().contains("\"hiddenButtons\":[]"));
+        assert_eq!(crate::shortcuts::command('M' as u32, true, true, false), Some("mobile"));
     }
 
     #[test]

@@ -37,13 +37,14 @@ pub const TOOLBAR_HEIGHT: f64 = 84.0;
 /// Altura extra da barra de busca na página (aparece abaixo das abas e do endereço).
 pub const FIND_HEIGHT: f64 = 40.0;
 
-const NEW_TAB_TITLE: &str = "Nova aba";
+/// O nome da página inicial (a do botão da casinha). É o que toda aba em branco mostra.
+const NEW_TAB_TITLE: &str = "Início";
 const PRIVATE_TAB_TITLE: &str = "Aba anônima";
 
 #[derive(Debug)]
 pub struct Tab {
     pub id: Id,
-    /// Vazio na página "Nova aba".
+    /// Vazio na página inicial ("Início").
     pub url: String,
     pub title: String,
     pub private: bool,
@@ -62,6 +63,8 @@ pub struct Tab {
     pub zoom: u32,
     /// Grupo de abas a que pertence (0 = nenhum).
     pub group: u32,
+    /// "Página para celular" ligada nesta aba (vale até a aba fechar).
+    pub mobile: bool,
 }
 
 /// A busca na página (Ctrl+F), da aba ativa.
@@ -144,6 +147,9 @@ pub enum Effect {
     /// Abrir as ferramentas do desenvolvedor (inspecionar, console e a barra de aparelhos que
     /// simula celular) da página desta aba.
     DevTools(Id),
+    /// Ligar (`on`) ou desligar a "Página para celular" nesta página (veja `mobile`). Com `reload`,
+    /// a página recarrega quando o motor termina de trocar, para o site ver a identificação nova.
+    Mobile { id: Id, on: bool, reload: bool },
     /// Script para rodar na barra.
     UiScript(String),
     /// Esconder anúncios na página.
@@ -405,6 +411,7 @@ impl Browser {
             previous_title: String::new(),
             zoom: 100,
             group: 0,
+            mobile: false,
         });
         id
     }
@@ -493,6 +500,15 @@ impl Browser {
                     id,
                     private: t.private,
                 });
+                // a página nova perdeu a simulação da antiga: antes do endereço, para a primeira
+                // visita já sair como celular
+                if t.mobile {
+                    effects.push(Effect::Mobile {
+                        id,
+                        on: true,
+                        reload: false,
+                    });
+                }
                 effects.push(Effect::Load {
                     id,
                     url: t.url.clone(),
@@ -540,7 +556,8 @@ impl Browser {
             effects.push(Effect::Destroy(id));
         }
         if self.tabs.is_empty() {
-            effects.push(Effect::Quit);
+            // fechar a última aba não fecha o navegador: volta para o Início (a casinha)
+            effects.extend(self.open_tab("", false, now));
         } else if self.active == id {
             let next = self.tabs[index.min(self.tabs.len() - 1)].id;
             effects.extend(self.activate(next, now));
@@ -1323,6 +1340,7 @@ impl Browser {
             "reader" => self.reader_toggle(),
             "print" => self.print_page(),
             "devtools" => self.devtools(),
+            "mobile" => self.mobile_toggle(),
             "pip-pick" => self.pip_pick(arg),
             "update-check" => self.update_check_now(),
             "update-now" => self.update_download(),
@@ -1785,6 +1803,10 @@ impl Browser {
                 0.0
             };
         let px = |v: f64| ((v * scale).round() as u32).min(height);
+        // "Página para celular": a página fica com a largura de um celular, no meio; a barra cobre a
+        // janela toda para pintar o fundo dos lados (como com as abas na vertical)
+        let phone = self.split.is_none() && self.tab(self.active).is_some_and(|t| t.mobile);
+        let fit = |area: Area| if phone { view::phone_area(area, scale) } else { area };
         if self.store.config.vertical_tabs {
             // A barra cobre a janela inteira (coluna de abas à esquerda, endereço em cima) e
             // as páginas ficam por cima dela, na parte que sobra.
@@ -1792,25 +1814,29 @@ impl Browser {
             let top = px(view::VERTICAL_BAR_HEIGHT + extra);
             return (
                 Some(full),
-                Some(Area {
+                Some(fit(Area {
                     x: left,
                     y: top,
                     width: width - left,
                     height: height - top,
-                }),
+                })),
             );
         }
         let bar = px(TOOLBAR_HEIGHT + extra);
         (
-            Some(Area {
-                height: bar,
-                ..full
+            Some(if phone {
+                full
+            } else {
+                Area {
+                    height: bar,
+                    ..full
+                }
             }),
-            Some(Area {
+            Some(fit(Area {
                 y: bar,
                 height: height - bar,
                 ..full
-            }),
+            })),
         )
     }
 
@@ -1821,13 +1847,14 @@ impl Browser {
             .iter()
             .map(|t| {
                 format!(
-                    "{{\"id\":{},\"title\":{},\"private\":{},\"loading\":{},\"asleep\":{},\"group\":{}}}",
+                    "{{\"id\":{},\"title\":{},\"private\":{},\"loading\":{},\"asleep\":{},\"group\":{},\"home\":{}}}",
                     t.id,
                     json(&t.title),
                     t.private,
                     t.loading,
                     !t.awake,
-                    t.group
+                    t.group,
+                    t.url.is_empty() && !t.private
                 )
             })
             .collect();
@@ -1944,13 +1971,14 @@ impl Browser {
             .tab(self.active)
             .is_some_and(|t| crate::translate::is_translated(&t.url));
         format!(
-            ",\"adSlots\":{},\"hiddenButtons\":[{}],\"translateLang\":{},\"languages\":[{}],\"translated\":{},\"nativeTitlebar\":{}",
+            ",\"adSlots\":{},\"hiddenButtons\":[{}],\"translateLang\":{},\"languages\":[{}],\"translated\":{},\"nativeTitlebar\":{},\"phone\":{}",
             config.ad_slots,
             hidden.join(","),
             json(&config.translate_lang),
             languages.join(","),
             translated,
-            config.native_titlebar
+            config.native_titlebar,
+            self.tab(self.active).is_some_and(|t| t.mobile)
         )
     }
 
@@ -2129,7 +2157,42 @@ mod tests {
         for _ in 0..2 {
             b.command("close", 7);
         }
-        assert!(b.command("close", 8).contains(&Effect::Quit));
+        // fechar a última aba não fecha o navegador: volta para o Início, com uma aba nova em branco
+        let fx = b.command("close", 8);
+        assert!(!fx.contains(&Effect::Quit));
+        assert_eq!(b.tabs.len(), 1);
+        let home = &b.tabs[0];
+        assert!(home.url.is_empty() && home.title == "Início" && home.awake && !home.private);
+        assert_eq!(b.active, home.id);
+        let (created, loaded) = (
+            fx.iter().any(|e| matches!(e, Effect::Create { id, private: false } if *id == home.id)),
+            fx.iter().any(|e| matches!(e, Effect::Load { id, url } if *id == home.id && url.is_empty())),
+        );
+        assert!(created && loaded && fx.contains(&Effect::Show(home.id)) && fx.contains(&Effect::FocusAddress));
+        // e quem manda fechar a janela continua fechando
+        assert!(b.command("win-close", 9).contains(&Effect::Quit));
+    }
+
+    #[test]
+    fn the_home_tab_is_marked_and_closing_the_last_private_tab_goes_home_not_private() {
+        let mut b = started();
+        // a aba em branco é o Início (com a casinha); uma página da internet e uma aba anônima não
+        let home = b.active;
+        assert_eq!(b.tab(home).unwrap().title, "Início");
+        assert!(b.state_json().contains(&format!("\"id\":{home},\"title\":\"Início\"")));
+        assert!(b.state_json().contains("\"group\":0,\"home\":true"));
+        b.command("go\texemplo.com", 1);
+        assert!(b.state_json().contains("\"home\":false") && !b.state_json().contains("\"home\":true"));
+        b.command("home", 2);
+        assert!(b.state_json().contains("\"home\":true"), "a casinha leva ao Início");
+        b.command("private", 3);
+        assert!(b.state_json().contains("\"home\":true") && b.state_json().contains("\"home\":false"));
+        // fechar as duas: sobra um Início comum (nunca anônimo), o navegador segue aberto
+        b.command("close", 4);
+        let fx = b.command("close", 5);
+        assert!(!fx.contains(&Effect::Quit));
+        assert_eq!(b.tabs.len(), 1);
+        assert!(!b.tabs[0].private && b.tabs[0].url.is_empty());
     }
 
     #[test]
@@ -2394,7 +2457,7 @@ mod tests {
         b.navigating(1, "https://site.com/arquivo.pdf");
         b.download_started(1, 1, "https://site.com/arquivo.pdf", FILE, 5);
         let t = b.tab(1).unwrap();
-        assert_eq!((t.url.as_str(), t.title.as_str(), t.loading), ("", "Nova aba", false));
+        assert_eq!((t.url.as_str(), t.title.as_str(), t.loading), ("", "Início", false));
 
         // uma página que não estava carregando não é mexida
         let mut b = started();

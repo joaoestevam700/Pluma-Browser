@@ -1,5 +1,22 @@
 # Histórico de mudanças do Pluma
 
+## 0.6.0 — 02/01/2027
+
+**Novo**
+- **Botão "Página para celular"** na barra do Pluma (ao lado do botão de imagem sobre imagem), sem precisar abrir o Inspecionar. Clique para ligar e clique de novo para desligar; o botão fica destacado enquanto está ligado. Atalho: **Ctrl+Shift+M**. Vale só para a aba em que você ligou: a página recarrega como se estivesse num celular (tela estreita no meio da janela, toque no lugar do mouse e identificação de celular Android), e as outras abas continuam normais. Uma aba com o celular ligado continua assim ao navegar e ao voltar do repouso. Se preferir, esconda o botão em Configurações → "Botões da barra" (o atalho continua funcionando).
+- **Início no lugar de "Nova aba"**: a página inicial do Pluma agora se chama **Início** e a aba dela mostra a **casinha**, o mesmo desenho do botão ao lado de atualizar. Aba nova (Ctrl+T, botão +) abre o Início.
+
+**Abas**
+- **Fechar a última aba não fecha mais o navegador**: ao fechar todas as abas (Ctrl+W ou o X da aba), o Pluma abre um Início novo e fica com o endereço pronto para digitar. Para fechar o Pluma de verdade, use o X da janela (ou Alt+F4). Se a última aba era anônima, o Início que aparece é normal, nunca anônimo.
+
+**Mudou**
+- O atalho **Ctrl+Shift+M** agora liga a página para celular do Pluma. O Inspecionar (F12, Ctrl+Shift+I, Ctrl+Shift+C) continua abrindo as ferramentas do Edge para a página; a barra de aparelhos que elas têm não apareceu no seu Pluma, por isso o botão novo existe.
+
+**Limites**
+- Só conferido em um navegador de verdade (Chromium) e nos testes automáticos; o botão funcionando dentro do WebView2 no Windows ainda não foi visto. Se o botão não fizer nada, me conte.
+- Se o Windows recusar o pedido, a aba volta ao normal sem mostrar aviso.
+- Em tela dividida a página não fica estreita no meio, mas o restante (toque e identificação de celular) vale.
+
 ## 0.5.0 — 01/01/2027
 
 **Novo**

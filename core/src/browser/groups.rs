@@ -713,11 +713,17 @@ mod tests {
         assert_eq!(order(&b), [(2, 0), (4, 0)]);
         assert!(b.groups.is_empty());
         assert_sound(&b);
-        // fechar o último grupo que tem todas as abas fecha o navegador, como fechar abas uma a uma
+        // fechar o último grupo que tem todas as abas não fecha o navegador: volta para o Início,
+        // como fechar as abas uma a uma
         b.command("group-new\t2", 4);
         let last = b.groups[0].id;
         b.command(&format!("group-add\t4\t{last}"), 4);
-        assert!(b.command(&format!("group-close\t{last}"), 5).contains(&Effect::Quit));
+        let fx = b.command(&format!("group-close\t{last}"), 5);
+        assert!(!fx.contains(&Effect::Quit));
+        assert_eq!(b.tabs.len(), 1, "sobra só o Início");
+        assert!(b.tabs[0].url.is_empty() && b.tabs[0].group == 0);
+        assert_eq!(b.active, b.tabs[0].id);
+        assert_sound(&b);
     }
 
     #[test]

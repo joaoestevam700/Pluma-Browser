@@ -11,6 +11,7 @@ pub mod import;
 pub mod instance;
 pub mod jsonread;
 pub mod lists;
+pub mod mobile;
 pub mod picker;
 pub mod pip;
 pub mod reader;
